@@ -25,18 +25,7 @@ import info.warplabs.warpdrop.ui.theme.RoundedFontFamily
 
 private const val GITHUB = "https://github.com/BioHazard786"
 
-private class FamilyApp(val name: String, val blurb: String, val live: String?, val repo: String, val here: Boolean = false)
-
-// Same apps and links as web/src/routes/about.tsx (and Warpstash's about page); blurbs are shorter for a phone.
-private val FAMILY = listOf(
-    FamilyApp("Warpstash", "Temporary file hosting", "https://stash.warplabs.info", "$GITHUB/warpstash"),
-    FamilyApp("Warpdrop", "Device-to-device file sharing", "https://drop.warplabs.info", "$GITHUB/warpdrop", here = true),
-    FamilyApp("Warpvault", "Zero-knowledge secret sharing", "https://vault.warplabs.info", "$GITHUB/warpvault"),
-    FamilyApp("Warpkey", "Self-hosted credential vault", null, "$GITHUB/warpkey"),
-    FamilyApp("Warptv", "Free live TV channels", "https://tv.warplabs.info", "$GITHUB/warptv"),
-)
-
-/** The web app's /about, as Android does it: a page under Settings with the app, its family, the developer and licenses. */
+/** The web app's /about, as Android does it: a page under Settings with the app, a link to its family, the developer and licenses. */
 @Composable
 fun AboutPage(onBack: () -> Unit, onLicenses: () -> Unit) {
     val uri = LocalUriHandler.current
@@ -45,20 +34,22 @@ fun AboutPage(onBack: () -> Unit, onLicenses: () -> Unit) {
 
         SectionHeader("The Warp family")
         RowGroup {
-            FAMILY.forEachIndexed { i, app ->
-                SegmentedListItem(
-                    onClick = { uri.openUri(app.live ?: app.repo) },
-                    shapes = ListItemDefaults.segmentedShapes(i, FAMILY.size),
-                    colors = rowColors(),
-                    leadingContent = { DeviceAvatar(app.name) },
-                    overlineContent = if (app.here) ({ Text("You are here") }) else null,
-                    supportingContent = { Text(app.blurb) },
-                    // the row opens the live app (or the source when there is none); the source always has its own button
-                    trailingContent = {
-                        IconButton(onClick = { uri.openUri(app.repo) }) { Glyph(R.drawable.ic_code, "${app.name} source code") }
-                    },
-                ) { Text(app.name) }
-            }
+            SegmentedListItem(
+                onClick = { uri.openUri("https://warplabs.info") },
+                shapes = ListItemDefaults.segmentedShapes(0, 2),
+                colors = rowColors(),
+                leadingContent = { DeviceAvatar("Warplabs") },
+                supportingContent = { Text("Warpdrop and the other Warp tools") },
+                trailingContent = { Glyph(R.drawable.ic_open_in_new, null) },
+            ) { Text("warplabs.info") }
+            SegmentedListItem(
+                onClick = { uri.openUri("$GITHUB/warpdrop") },
+                shapes = ListItemDefaults.segmentedShapes(1, 2),
+                colors = rowColors(),
+                leadingContent = { Glyph(R.drawable.ic_code) },
+                supportingContent = { Text("Warpdrop on GitHub") },
+                trailingContent = { Glyph(R.drawable.ic_open_in_new, null) },
+            ) { Text("Source code") }
         }
 
         SectionHeader("The developer")
