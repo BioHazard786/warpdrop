@@ -138,9 +138,9 @@ func (t *RTCTransport) Recv(ctx context.Context) (Wire, error) {
 	}
 }
 
-// closeGrace bounds how long Close waits for queued data to leave before tearing the connection down.
+// CloseGrace bounds how long Close waits for queued data to leave before tearing the connection down.
 // A cancel can sit behind megabytes of queued file data, so a slow runner needs more than a second to flush it.
-const closeGrace = 3 * time.Second
+const CloseGrace = 3 * time.Second
 
 // Close ends the link without losing what was just sent (a final cancel or file_done). Closing only the data channel
 // first makes SCTP deliver queued data before it resets the stream; we wait for that to finish, then drop the connection.
@@ -148,7 +148,7 @@ func (t *RTCTransport) Close() error {
 	t.once.Do(func() {
 		close(t.done) // local readers see the close immediately
 		_ = t.dc.Close()
-		deadline := time.Now().Add(closeGrace)
+		deadline := time.Now().Add(CloseGrace)
 		for t.dc.ReadyState() != webrtc.DataChannelStateClosed && time.Now().Before(deadline) {
 			time.Sleep(5 * time.Millisecond)
 		}

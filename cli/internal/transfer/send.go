@@ -314,12 +314,13 @@ func (r *room) shutdown() {
 	}
 	r.mu.Unlock()
 	r.send(map[string]any{"t": "close_room"})
-	// ctx is cancelled by now, so each running session is sending its cancel frame; give them a moment before closing
+	// ctx is cancelled by now, so each running session is sending its cancel frame. Wait longer than the transport's
+	// own flush: disposing the link first drops the frame.
 	done := make(chan struct{})
 	go func() { r.sessions.Wait(); close(done) }()
 	select {
 	case <-done:
-	case <-time.After(2 * time.Second):
+	case <-time.After(protocol.CloseGrace + time.Second):
 	}
 	for _, l := range links {
 		l.dispose(false)
