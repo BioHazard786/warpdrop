@@ -28,7 +28,10 @@ beforeAll(async () => {
     const bin = join(dir, "server")
     execFileSync("go", ["build", "-o", bin, "./cmd/server"], { cwd: BACKEND, stdio: "pipe" })
     const port = 20000 + Math.floor(Math.random() * 20000)
-    proc = spawn(bin, [], { env: { ...process.env, PORT: String(port) }, stdio: "ignore" })
+    proc = spawn(bin, [], {
+      env: { ...process.env, PORT: String(port), VPN_ASN_DB: "off" },
+      stdio: "ignore",
+    })
     base = `127.0.0.1:${port}`
     for (let i = 0; i < 50 && !ready; i++) {
       ready = await fetch(`http://${base}/healthz`).then(

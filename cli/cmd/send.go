@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -93,6 +94,7 @@ func runSend(ctx context.Context, paths []string) error {
 	var invite func(roomID, token string) error
 	var direct net.Conn
 	var to nearby.Device
+	var pair transfer.PairKey
 	if nearbyMode {
 		f, err := startFinder(runCtx, cfg, online, lan.NewID())
 		if err != nil {
@@ -101,23 +103,29 @@ func runSend(ctx context.Context, paths []string) error {
 		if f.lobby != nil {
 			defer f.lobby.Close()
 		}
-		if to, err = pickDevice(runCtx, f, flagTo); err != nil {
+		if to, err = pickDevice(runCtx, f, flagTo, "Send to"); err != nil {
 			return err
+		}
+		if p, ok := loadPairs().Find(to.Pair); ok {
+			pair = transfer.PairKey{Tag: to.Pair, Secret: p.Secret}
 		}
 		if to.LAN != nil {
 			var derr error
 			if direct, derr = lan.Dial(runCtx, *to.LAN); derr != nil {
-				if !to.InLobby() || f.lobby == nil {
+				if !to.Invitable() || f.lobby == nil {
 					return derr
 				}
 				ui.PrintWarningf("%v: using the server instead", derr)
 			}
 		}
 		if direct == nil {
+			if f.lobby == nil {
+				return errors.New("cannot reach that device: not connected to the server")
+			}
 			lobby := f.lobby
-			invite = func(roomID, token string) error { return lobby.Invite(to.ID, roomID, token) }
+			invite = func(roomID, token string) error { return lobby.Invite(to, roomID, token, false) }
 		}
-		ui.PrintInfof("Sending to %s", to.Name)
+		ui.PrintInfof("Sending to %s", pairLabel(to))
 	}
 	m := &meter{}
 	go m.Run(runCtx)
@@ -177,9 +185,9 @@ func runSend(ctx context.Context, paths []string) error {
 	}
 	switch {
 	case direct != nil:
-		err = transfer.RunSendLAN(runCtx, direct, to.Name, srcs, deviceName(), hooks)
+		err = transfer.RunSendLAN(runCtx, direct, to.Name, srcs, deviceName(), pair, hooks)
 	case invite != nil:
-		err = transfer.RunSendNearby(runCtx, cfg, srv, srcs, deviceName(), hooks, invite)
+		err = transfer.RunSendNearby(runCtx, cfg, srv, srcs, deviceName(), hooks, pair, invite)
 	default:
 		err = transfer.RunSend(runCtx, cfg, srv, srcs, deviceName(), hooks)
 	}

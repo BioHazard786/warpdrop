@@ -28,6 +28,11 @@ services:
       # Android app: signing-cert SHA-256(s) so share links open the app (served at /.well-known/assetlinks.json)
       ANDROID_PACKAGE: ${ANDROID_PACKAGE:-com.biohazard786.warpdrop}
       ANDROID_CERT_SHA256: ${ANDROID_CERT_SHA256:-}
+      # IPv4-only and IPv6-only addresses of this server, so dual-stack devices join both of their networks' lists
+      NEARBY_V4_URL: ${NEARBY_V4_URL:-}
+      NEARBY_V6_URL: ${NEARBY_V6_URL:-}
+      # IP-to-network table for the "you're on a VPN" hint (URL or file); "off" disables it
+      VPN_ASN_DB: ${VPN_ASN_DB:-https://iptoasn.com/data/ip2asn-combined.tsv.gz}
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]

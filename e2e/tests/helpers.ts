@@ -75,8 +75,8 @@ export interface Cli {
   kill(): void
 }
 
-export function runCli(args: string[], cwd?: string): Cli {
-  const proc = spawn(CLI, args, { cwd, env: { ...process.env, WARPDROP_SERVER: BASE, NO_COLOR: "1" } })
+export function runCli(args: string[], cwd?: string, env: Record<string, string> = {}): Cli {
+  const proc = spawn(CLI, args, { cwd, env: { ...process.env, WARPDROP_SERVER: BASE, NO_COLOR: "1", ...env } })
   let out = ""
   proc.stdout!.on("data", (d) => (out += d))
   proc.stderr!.on("data", (d) => (out += d))

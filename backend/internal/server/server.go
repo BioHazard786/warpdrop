@@ -21,6 +21,7 @@ import (
 	"github.com/BioHazard786/Warpdrop/backend/internal/relay"
 	"github.com/BioHazard786/Warpdrop/backend/internal/signaling"
 	"github.com/BioHazard786/Warpdrop/backend/internal/version"
+	"github.com/BioHazard786/Warpdrop/backend/internal/vpn"
 )
 
 const (
@@ -30,9 +31,13 @@ const (
 	maxLobbyConnsPerIP = 100
 )
 
-const csp = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; " +
-	"img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' ws: wss:; " +
-	"frame-src 'self'; worker-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'self'"
+// contentPolicy is the SPA's CSP; extra are origins it may also fetch from (the nearby IPv4/IPv6-only hosts).
+func contentPolicy(extra []string) string {
+	connect := strings.TrimSpace("'self' ws: wss: " + strings.Join(extra, " "))
+	return "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; " +
+		"img-src 'self' data: blob:; font-src 'self' data:; connect-src " + connect + "; " +
+		"frame-src 'self'; worker-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'self'"
+}
 
 type Server struct {
 	cfg   config.Config
@@ -42,11 +47,22 @@ type Server struct {
 	lobby *ratelimit.Conns // /ws?lobby=1
 	up    websocket.Upgrader
 	spa   fs.FS
+	csp   string
+	// VPN flags client addresses on VPN and hosting networks for the nearby list; main loads its table.
+	VPN *vpn.Detector
 }
 
 // New builds the handler. spa may be nil (API only).
 func New(cfg config.Config, spa fs.FS) (*Server, http.Handler) {
-	s := &Server{cfg: cfg, conns: ratelimit.NewConns(maxConnsPerIP), lobby: ratelimit.NewConns(maxLobbyConnsPerIP), spa: spa}
+	s := &Server{cfg: cfg, conns: ratelimit.NewConns(maxConnsPerIP), lobby: ratelimit.NewConns(maxLobbyConnsPerIP), spa: spa,
+		VPN: &vpn.Detector{}}
+	var origins []string
+	for _, u := range cfg.NearbyNetURLs {
+		if p, err := url.Parse(u); err == nil && p.Host != "" {
+			origins = append(origins, p.Scheme+"://"+p.Host)
+		}
+	}
+	s.csp = contentPolicy(origins)
 	s.up = websocket.Upgrader{ReadBufferSize: 32 << 10, WriteBufferSize: 32 << 10, CheckOrigin: s.checkOrigin}
 	var tickets signaling.Tickets
 	if cfg.RelayEnabled {
@@ -56,6 +72,7 @@ func New(cfg config.Config, spa fs.FS) (*Server, http.Handler) {
 		tickets = s.relay
 	}
 	s.hub = signaling.NewHub(tickets)
+	s.hub.VPN = s.VPN.Is
 	if k := cfg.RateScale; k > 0 && k != 1 {
 		s.hub.Create = ratelimit.NewIP(10*k, max(1, int(5*k)))
 		s.hub.Join = ratelimit.NewIP(30*k, max(1, int(10*k)))
@@ -70,6 +87,7 @@ func New(cfg config.Config, spa fs.FS) (*Server, http.Handler) {
 		mux.HandleFunc("GET /relay/{ticket}", s.relay.Handler)
 	}
 	mux.HandleFunc("GET /api/config", s.serveConfig)
+	mux.HandleFunc("GET /api/net", s.serveNet)
 	mux.HandleFunc("GET /.well-known/assetlinks.json", s.serveAssetLinks)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("ok")) })
 	mux.HandleFunc("GET /", s.serveSPA)
@@ -180,11 +198,55 @@ func (s *Server) serveWS(w http.ResponseWriter, r *http.Request) {
 func (s *Server) serveConfig(w http.ResponseWriter, _ *http.Request) {
 	c := ice.Build(s.cfg.STUNURLs, s.cfg.TURNURLs, s.cfg.TURNSecret, s.relay != nil, signaling.MaxReceivers, time.Now())
 	c.Version = version.Version
+	c.NetURLs = s.cfg.NearbyNetURLs
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	if err := json.NewEncoder(w).Encode(c); err != nil {
 		slog.Warn("config encode failed", "err", err)
 	}
+}
+
+// serveNet hands out a token proving which network the caller reached this server from (see Hub.NetToken). The web
+// app fetches it from this server's IPv4-only and IPv6-only hostnames, which are other origins: only the site itself
+// (a parent domain of the host asked, or ALLOWED_ORIGINS) may read it, so no other website can learn a visitor's token.
+func (s *Server) serveNet(w http.ResponseWriter, r *http.Request) {
+	h := w.Header()
+	h.Set("Cache-Control", "no-store")
+	h.Set("Vary", "Origin")
+	if o := r.Header.Get("Origin"); o != "" {
+		if !s.netOriginOK(o, r.Host) {
+			http.Error(w, "origin not allowed", http.StatusForbidden)
+			return
+		}
+		h.Set("Access-Control-Allow-Origin", o)
+	}
+	h.Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]string{"token": s.hub.NetToken(ClientIP(r, s.cfg.TrustedProxies), time.Now())})
+}
+
+func (s *Server) netOriginOK(origin, host string) bool {
+	u, err := url.Parse(origin)
+	if err != nil || u.Host == "" {
+		return false
+	}
+	h := strings.ToLower(hostOnly(host))
+	o := strings.ToLower(u.Hostname())
+	if h == o || strings.HasSuffix(h, "."+o) {
+		return true
+	}
+	for _, a := range s.cfg.AllowedOrigins {
+		if strings.EqualFold(a, origin) {
+			return true
+		}
+	}
+	return false
+}
+
+func hostOnly(hostport string) string {
+	if h, _, err := net.SplitHostPort(hostport); err == nil {
+		return h
+	}
+	return hostport
 }
 
 // serveAssetLinks lets Android verify that this domain's /r/ links belong to the app (Digital Asset Links).
@@ -207,7 +269,7 @@ func (s *Server) serveAssetLinks(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) serveSPA(w http.ResponseWriter, r *http.Request) {
 	h := w.Header()
-	h.Set("Content-Security-Policy", csp)
+	h.Set("Content-Security-Policy", s.csp)
 	h.Set("X-Content-Type-Options", "nosniff")
 	h.Set("Referrer-Policy", "no-referrer")
 	if s.spa == nil {

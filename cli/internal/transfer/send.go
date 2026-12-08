@@ -45,6 +45,8 @@ var InviteTimeout = 60 * time.Second
 var (
 	ErrDeclined = errors.New("receiver declined")
 	ErrNoAnswer = errors.New("no response")
+	// ErrUnpaired: a paired device refused the pairing's secret; it was unpaired on that side.
+	ErrUnpaired = errors.New("that device no longer has this one paired")
 )
 
 var reasonText = map[protocol.Reason]string{
@@ -55,6 +57,12 @@ var reasonText = map[protocol.Reason]string{
 	protocol.ReasonProtocolError: "protocol error",
 	protocol.ReasonClosed:        "connection lost",
 }
+
+// PairKey is a pairing as a sender uses it: Tag names it, Secret authenticates the session.
+type PairKey struct{ Tag, Secret string }
+
+// Pairing is a pairing that was just made: keep Secret, and show Peer as the other device's name.
+type Pairing struct{ Secret, Peer string }
 
 type room struct {
 	ctx    context.Context
@@ -67,6 +75,8 @@ type room struct {
 	secret string
 	h      SendHooks
 	invite func(roomID, token string) error // nearby: ask the chosen device to join once the room exists
+	pair   string                           // paired send: the pairing's tag (secret holds the pairing's secret)
+	paired chan Pairing                     // pairing session instead of files: the first pairing made ends it
 
 	mu     sync.Mutex // guards sig, roomID, token, links
 	sig    *signaling.Client
@@ -82,36 +92,53 @@ type room struct {
 // RunSend creates a room and serves every receiver that joins until ctx is cancelled or the room dies.
 // Cancelling ctx tells active receivers "cancelled" and closes the room.
 func RunSend(ctx context.Context, cfg config.Config, srv config.Server, files []protocol.Source, device string, h SendHooks) error {
-	return runSend(ctx, cfg, srv, files, device, h, nil)
+	_, err := runSend(ctx, cfg, srv, files, device, h, nil, PairKey{}, false)
+	return err
 }
 
 // RunSendNearby is RunSend for a device picked from the nearby list: there is no share code, the room admits only
 // the invited device, and both screens show the handshake's 6-digit code. invite is called once with the room's
-// id and token.
-func RunSendNearby(ctx context.Context, cfg config.Config, srv config.Server, files []protocol.Source, device string, h SendHooks, invite func(roomID, token string) error) error {
-	return runSend(ctx, cfg, srv, files, device, h, invite)
+// id and token. With pair set (a paired device) the pairing's secret authenticates the session instead of a code.
+func RunSendNearby(ctx context.Context, cfg config.Config, srv config.Server, files []protocol.Source, device string, h SendHooks, pair PairKey, invite func(roomID, token string) error) error {
+	_, err := runSend(ctx, cfg, srv, files, device, h, invite, pair, false)
+	return err
 }
 
-func runSend(ctx context.Context, cfg config.Config, srv config.Server, files []protocol.Source, device string, h SendHooks, invite func(roomID, token string) error) error {
+// RunPairNearby pairs with a device picked from the nearby list (invite must send kind "pair"): both screens show
+// a code, and the other side confirms it. The PeerView reaches "done" when the pairing is made.
+func RunPairNearby(ctx context.Context, cfg config.Config, srv config.Server, device string, h SendHooks, invite func(roomID, token string) error) (Pairing, error) {
+	return runSend(ctx, cfg, srv, nil, device, h, invite, PairKey{}, true)
+}
+
+// RunPairCode pairs with whoever joins with the share code that h.OnRoom gets (any network): the words
+// authenticate the session, and the joining side confirms.
+func RunPairCode(ctx context.Context, cfg config.Config, srv config.Server, device string, h SendHooks) (Pairing, error) {
+	return runSend(ctx, cfg, srv, nil, device, h, nil, PairKey{}, true)
+}
+
+func runSend(ctx context.Context, cfg config.Config, srv config.Server, files []protocol.Source, device string, h SendHooks, invite func(roomID, token string) error, pair PairKey, pairing bool) (Pairing, error) {
 	var entries []protocol.FileEntry
 	r := &room{ctx: ctx, cfg: cfg, srv: srv, files: files, device: device, h: h, invite: invite,
-		links: map[string]*link{}, fatal: make(chan error, 1)}
+		links: map[string]*link{}, fatal: make(chan error, 1), pair: pair.Tag, secret: pair.Secret}
 	if invite == nil {
 		r.secret = protocol.GenerateSecret()
+	}
+	if pairing {
+		r.paired = make(chan Pairing, 1)
 	}
 	for _, f := range files {
 		r.prefix = append(r.prefix, r.total)
 		r.total += f.Entry.Size
 		entries = append(entries, f.Entry)
 	}
-	if len(entries) == 0 {
-		return errors.New("no files to send")
+	if len(entries) == 0 && !pairing {
+		return Pairing{}, errors.New("no files to send")
 	}
 	if b, _ := json.Marshal(protocol.NewManifest(entries)); len(b) > protocol.MaxManifestBytes || len(entries) > protocol.MaxFiles {
-		return errors.New("too many files for one transfer: put them in a zip first")
+		return Pairing{}, errors.New("too many files for one transfer: put them in a zip first")
 	}
 	if err := r.dial(false); err != nil {
-		return err
+		return Pairing{}, err
 	}
 	lastRoom.Store(r)
 	defer r.shutdown()
@@ -125,15 +152,17 @@ func runSend(ctx context.Context, cfg config.Config, srv config.Server, files []
 		r.mu.Unlock()
 		select {
 		case <-ctx.Done():
-			return nil
+			return Pairing{}, nil
 		case <-noAnswer:
-			return ErrNoAnswer
+			return Pairing{}, ErrNoAnswer
 		case err := <-r.fatal:
-			return err
+			return Pairing{}, err
+		case p := <-r.paired: // nil channel unless pairing
+			return p, nil
 		case m, ok := <-in:
 			if !ok {
 				if err := r.reconnect(); err != nil {
-					return err
+					return Pairing{}, err
 				}
 				continue
 			}
@@ -141,7 +170,7 @@ func runSend(ctx context.Context, cfg config.Config, srv config.Server, files []
 				noAnswer = nil
 			}
 			if err := r.handle(m); err != nil {
-				return err
+				return Pairing{}, err
 			}
 		}
 	}
@@ -416,38 +445,66 @@ func (l *link) attach(t protocol.Transport, from *protocol.RTCPeer) {
 	l.update(func(v *PeerView) { v.Transport, v.Status = kind, "authenticating" })
 
 	l.r.sessions.Go(func() {
-		res := protocol.RunSender(l.r.ctx, t, protocol.SenderOptions{
-			RoomID: l.r.roomID, Secret: l.r.secret, Device: l.r.device, Files: l.r.files,
-			OnProgress: func(idx int, b int64) {
-				l.update(func(v *PeerView) { v.Sent, v.Status = l.r.prefix[idx]+b, "sending" })
-			},
-			OnFileDone: func(int) { l.update(func(v *PeerView) { v.FilesDone++ }) },
-			OnOffered:  func() { l.update(func(v *PeerView) { v.Status = "waiting" }) },
-			OnSAS:      func(sas string) { l.update(func(v *PeerView) { v.SAS = sas }) },
-		})
-		l.mu.Lock()
-		stale, gone := l.gen != gen || l.closed, l.gone
-		l.mu.Unlock()
-		if stale {
-			return
-		}
-		switch res.Status {
-		case protocol.StatusDone:
-			l.update(func(v *PeerView) { v.Status = "done" })
-		case protocol.StatusClosed:
-			if gone {
-				l.dispose(true)
-			} else { // wait for the receiver to reconnect and resume
-				l.update(func(v *PeerView) { v.Status, v.Transport = "connecting", "" })
+		var res protocol.Result
+		if l.r.paired != nil {
+			var p Pairing
+			p.Secret, p.Peer, res = protocol.RunPairSender(l.r.ctx, t, protocol.PairOptions{
+				RoomID: l.r.roomID, Secret: l.r.secret, Device: l.r.device,
+				OnSAS: func(sas string) { l.update(func(v *PeerView) { v.SAS, v.Status = sas, "waiting" }) },
+			})
+			if res.Status == protocol.StatusDone {
+				select {
+				case l.r.paired <- p:
+				default: // another joiner paired first
+				}
 			}
-		default:
-			if res.Reason == protocol.ReasonAuthFailed {
-				l.r.authFailed()
-			}
-			why := reasonText[res.Reason]
-			l.update(func(v *PeerView) { v.Status, v.Reason = "failed", why })
+		} else {
+			res = l.run(t)
 		}
+		l.finish(gen, res)
 	})
+}
+
+// run is one file session with the receiver on t.
+func (l *link) run(t protocol.Transport) protocol.Result {
+	return protocol.RunSender(l.r.ctx, t, protocol.SenderOptions{
+		RoomID: l.r.roomID, Secret: l.r.secret, Pair: l.r.pair, Device: l.r.device, Files: l.r.files,
+		OnProgress: func(idx int, b int64) {
+			l.update(func(v *PeerView) { v.Sent, v.Status = l.r.prefix[idx]+b, "sending" })
+		},
+		OnFileDone: func(int) { l.update(func(v *PeerView) { v.FilesDone++ }) },
+		OnOffered:  func() { l.update(func(v *PeerView) { v.Status = "waiting" }) },
+		OnSAS:      func(sas string) { l.update(func(v *PeerView) { v.SAS = sas }) },
+	})
+}
+
+// finish reports how session gen ended.
+func (l *link) finish(gen int, res protocol.Result) {
+	l.mu.Lock()
+	stale, gone := l.gen != gen || l.closed, l.gone
+	l.mu.Unlock()
+	if stale {
+		return
+	}
+	switch res.Status {
+	case protocol.StatusDone:
+		l.update(func(v *PeerView) { v.Status = "done" })
+	case protocol.StatusClosed:
+		if gone {
+			l.dispose(true)
+		} else { // wait for the receiver to reconnect and resume
+			l.update(func(v *PeerView) { v.Status, v.Transport = "connecting", "" })
+		}
+	default:
+		if res.Reason == protocol.ReasonAuthFailed {
+			l.r.authFailed()
+		}
+		why := reasonText[res.Reason]
+		if res.Reason == protocol.ReasonAuthFailed && l.r.pair != "" {
+			why = ErrUnpaired.Error()
+		}
+		l.update(func(v *PeerView) { v.Status, v.Reason = "failed", why })
+	}
 }
 
 // onSignalingLeft: the receiver's signaling socket is gone. A live session must outlive that.

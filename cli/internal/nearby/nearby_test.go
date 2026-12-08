@@ -27,3 +27,16 @@ func TestMergeKeepsOneEntryPerNameAndPrefersBoth(t *testing.T) {
 		t.Fatalf("browser has no direct route: %+v", d)
 	}
 }
+
+func TestMergeMatchesByLanIDNotName(t *testing.T) {
+	lobby := []Device{{ID: "a", Name: "Phone", LanID: "p1"}, {ID: "b", Name: "Phone", LanID: "p2"}, {ID: "c", Name: "Old"}}
+	peers := []lan.Peer{{ID: "p2", Name: "Phone"}, {ID: "x", Name: "Old"}, {ID: "p9", Name: "Tablet", Reach: "0123456789abcdef0123456789abcdef"}}
+	got := Merge(lobby, peers)
+	byID := map[string]Device{}
+	for _, d := range got {
+		byID[d.ID] = d
+	}
+	if len(got) != 4 || byID["a"].LAN != nil || byID["b"].LAN == nil || byID["c"].LAN == nil || !byID["lan:p9"].Invitable() {
+		t.Fatalf("got %+v", got)
+	}
+}

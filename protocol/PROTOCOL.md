@@ -111,21 +111,26 @@ A second way to meet. The transfer protocol (sections 3-5) is unchanged; only di
 
 ### Lobby
 
-A client opens `/ws?lobby=1` (same path, so proxies need no change; counted in a separate per-IP connection pool) and sends `nearby_join {v:2, device, client, hidden?}`. A lobby socket may send only `nearby_*` messages and every other socket none of them.
+A client opens `/ws?lobby=1` (same path, so proxies need no change; counted in a separate per-IP connection pool) and sends `nearby_join`. A lobby socket may send only `nearby_*` messages and every other socket none of them.
 
-The server groups clients by network: the same public IPv4, the same IPv6 /64, or any private/loopback/link-local address.
+The server puts each client in groups and lists to it everyone it shares a group with:
+
+- **Its network** (`n:<key>`): the same public IPv4, the same IPv6 /64, or `lan` for any private/loopback/link-local address. A dual-stack device may reach the server over IPv6 while its neighbour uses IPv4: it proves its other address with `nets` (below) and joins that network too.
+- **Its pairings** (`p:<tag>`, section 8): two paired devices list each other wherever they are, hidden or not.
 
 | Direction | Message |
 |---|---|
-| client → server | `nearby_join {v, device, client, hidden}` → `nearby_joined {peer_id, devices:[{peer_id, device, client}]}`. `hidden` clients see the list and can send, but are not listed and cannot be invited |
-| server → client | `nearby_peer {peer}`, `nearby_peer_left {peer_id}` |
+| client → server | `nearby_join {v, device, client, hidden?, pairs?, lan?, nets?}` → `nearby_joined {peer_id, devices:[peer], reach, vpn}`. `pairs`: up to 64 pairing tags (32 hex). `lan`: its local-network id (mDNS/beacon `id`) so others merge the two lists exactly. `nets`: up to 4 network tokens. `hidden` clients see the list and can send, but are listed only to their paired devices. `reach` is this connection's handle (32 hex) for `nearby_invite {reach}`. `vpn`: the server thinks the client's address belongs to a VPN, proxy or hosting network (a hint for the UI) |
+| server → client | `nearby_peer {peer}`, `nearby_peer_left {peer_id}`. A `peer` is `{peer_id, device, client, lan?, pair?}`; `pair` is the tag of a pairing the two share |
 | client → server | `nearby_leave` |
-| sender → server | `nearby_invite {to, room_id, token}`; `token` proves the sender created the room |
-| server → target | `nearby_invite {peer, room_id, ticket}` |
+| sender → server | `nearby_invite {to \| reach, room_id, token, kind?}`; `token` proves the sender created the room. `reach` invites a device heard on the local network but not in this list (a VPN gives it another public address). `kind: "pair"` asks to pair instead of sending files |
+| server → target | `nearby_invite {peer, room_id, ticket, kind?}` |
 | target → server | `nearby_decline {room_id, ticket, reason}`; `reason` is `declined` or `busy`; spends the ticket |
-| server → sender (room socket) | `invite_declined {peer_id, device, reason}`; `peer_id` is the `to` it invited |
+| server → sender (room socket) | `invite_declined {peer_id, device, reason}`; `peer_id` is the `to` (or `reach`) it invited |
 
-Limits: 50 devices per network. A client in the lobby cannot also be in a room on that connection.
+**Network tokens**: `GET /api/net` returns `{token}`, an HMAC-signed note of the caller's network key, valid 5 minutes. `/api/config` lists `netUrls`, the server's IPv4-only and IPv6-only addresses (`NEARBY_V4_URL`, `NEARBY_V6_URL`); a client fetches a token from each before joining, so it is listed on both of its networks. Browsers may fetch it from the site's own origin or a parent domain's (CORS), so another site cannot learn a visitor's network.
+
+Limits: 50 devices per network (a full extra network is skipped, a full home network refuses the join), 10 per pairing. A client in the lobby cannot also be in a room on that connection.
 
 ### Gated rooms
 
@@ -143,7 +148,7 @@ The secret is the empty string, so `root = HKDF(ikm="", salt=room_id, ...)` and 
 
 The order matters: the sender fixes its key before it sees the receiver's, and the receiver fixes its key before the sender reveals, so an attacker cannot choose keys that make the two sides' codes match. Each side's code is then effectively a 1-in-10^6 guess.
 
-`shortcut: the code authenticates the session only if the users actually compare it, and it does not stop someone on the network from asking to send. Receivers must accept each transfer. Upgrade path: remembered devices with long-term identity keys.`
+`shortcut: the code authenticates the session only if the users actually compare it, and it does not stop someone on the network from asking to send. Receivers must accept each transfer. Paired devices (section 8) skip the code.`
 
 Test vectors: `fixtures/crypto-vectors.json` key `nearby`.
 
@@ -151,11 +156,31 @@ Test vectors: `fixtures/crypto-vectors.json` key `nearby`.
 
 Browsers cannot do mDNS or open sockets, so this exists only between CLI, Android and desktop apps. It needs no server, so it works offline. Web clients are reached through the lobby as above.
 
-**Discovery**: DNS-SD service `_warpdrop._tcp` on `local.`. Instance name = a random per-process id. TXT: `v=2`, `id=<same id>`, `name=<device label>`, `client=<cli|mobile|...>`. SRV/A/AAAA give the TCP port and addresses (link-local IPv6 is skipped: it cannot be dialed without a zone). A device is also in the lobby list under the same `device` label; clients merge the two lists by that name and prefer the direct route, falling back to an invite when the dial fails.
+**Discovery**: DNS-SD service `_warpdrop._tcp` on `local.`. Instance name = a random per-process id. TXT: `v=2`, `id=<same id>`, `name=<device label>`, `client=<cli|mobile|...>`, `r=<reach>` once connected to the lobby. SRV/A/AAAA give the TCP port and addresses (link-local IPv6 is skipped: it cannot be dialed without a zone). A device is also in the lobby list with `lan` = its `id`; clients merge the two lists by it (by the `device` label for servers that do not pass `lan`) and prefer the direct route, falling back to an invite (by `to`, or by `reach` when it is not in the list) when the dial fails.
+
+**Beacons**, for networks that drop multicast: UDP port 53319. Every 5 s a device that accepts connections broadcasts `{t:"warpdrop", v:2, id, name, client, port, r?}` to 255.255.255.255 and its subnets' broadcast addresses; one missed for 16 s is gone. On start it broadcasts a probe `{t:"warpdrop_probe", v:2, id}`, and while it has heard nobody it probes every host of its subnets (at most a /22) after 4 s and then every minute. A probe is answered with a beacon sent to the probe's source address and port. Datagrams over 1 KiB or failing validation are ignored.
 
 **Roles**: the dialer is the sender, the listener is the receiver. `room_id` is the constant `"lan"`, the secret is empty, so the handshake is exactly section 7's code-less one and both users compare the 6-digit code.
 
 **Framing**: the relay's (section 4), with the WebSocket message replaced by `type(1) ‖ len(4, big-endian) ‖ data`: `type` 1 = text, 2 = binary; `len` at most 1 MiB. Anything else closes the connection. Text only before the cipher is enabled; after, every frame is sealed and keepalives run as on the relay. Writes block on the socket, which is the backpressure.
 
+**Paired devices** use section 8's handshake here too (`room_id` `"lan"`).
+
 **Receiver rules** (anyone on the network can connect): one connection is handled at a time and others are closed at once; handshakes time out after 20 s; an address whose offer was declined or cancelled is ignored for 30 s; the user is asked for every transfer. There is no resume: a dropped connection fails the transfer and the sender starts again.
+
+## 8. Pairing
+
+Two devices that compared a code once (or met with share-code words) can keep a long-term secret. Afterwards the server lists them to each other on any network (section 7), and their transfers are authenticated by the secret: no code to compare.
+
+`tag = hex(HMAC-SHA256(secret bytes, "warpdrop/2/pair-tag")[0:16])` names a pairing to the server and in hellos without revealing it. Test vector: `fixtures/crypto-vectors.json` key `pair`.
+
+**Making a pairing** is a session like a transfer, reached the same ways (a nearby invite with `kind: "pair"`, a share code, or the local network):
+
+1. The sender's `hello` carries `mode: "pair"`. The handshake is otherwise unchanged: code-less (section 7, both users compare the 6-digit code) or with the share code's words (no code to compare).
+2. After `auth` the sender sends `pair {secret}`: 32 fresh random bytes, hex.
+3. The receiver asks its user. Yes: it keeps the secret with the sender's device name and answers `pair_ok`; no: `cancel {reason:"declined"}`. The sender keeps the secret only once `pair_ok` arrives.
+
+**Sending to a paired device**: the sender's `hello {pub, pair:<tag>}` (no `commit`), and the handshake runs as section 3 with the pairing's secret as the secret. A receiver without words looks the tag up: unknown, it answers `cancel {reason:"auth_failed"}` and never falls back to the code-less handshake. The receiver learns which paired device it is (by the tag the MAC proved) and may accept without asking if its user said so for that device.
+
+Clients store the secrets privately (CLI: `pairs.json` next to the config, mode 0600; apps: their private storage) as `[{secret, name, auto, added}]`. Forgetting a pairing on one side is enough to stop it working: the other side's sends then fail with `auth_failed`.
 

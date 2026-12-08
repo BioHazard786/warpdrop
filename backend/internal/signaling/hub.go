@@ -54,23 +54,30 @@ type Hub struct {
 	Relay   *ratelimit.IP
 	Invite  *ratelimit.IP
 	Lobby   *ratelimit.IP // nearby_join: every open tab joins, so it must not eat the room-join budget
+	// VPN reports whether an address belongs to a VPN, proxy or hosting network (nil: never). Nearby clients are
+	// told, so they can explain an empty list.
+	VPN func(ip string) bool
 
-	mu      sync.Mutex
-	rooms   map[string]*Room
-	lobbies map[string]map[string]*Client // network key -> peer id -> client
+	mu        sync.Mutex
+	rooms     map[string]*Room
+	lobbies   map[string]map[string]*Client // group ("n:<network key>" or "p:<pair tag>") -> peer id -> client
+	reach     map[string]*Client            // reach handle -> lobby client
+	netSecret []byte                        // signs network tokens; per process, so a restart just means a refetch
 }
 
 func NewHub(t Tickets) *Hub {
 	return &Hub{
-		Grace:   Grace,
-		Tickets: t,
-		Create:  ratelimit.NewIP(10, 5),
-		Join:    ratelimit.NewIP(30, 10),
-		Relay:   ratelimit.NewIP(30, 10),
-		Invite:  ratelimit.NewIP(30, 10),
-		Lobby:   ratelimit.NewIP(60, 20),
-		rooms:   map[string]*Room{},
-		lobbies: map[string]map[string]*Client{},
+		Grace:     Grace,
+		Tickets:   t,
+		Create:    ratelimit.NewIP(10, 5),
+		Join:      ratelimit.NewIP(30, 10),
+		Relay:     ratelimit.NewIP(30, 10),
+		Invite:    ratelimit.NewIP(30, 10),
+		Lobby:     ratelimit.NewIP(60, 20),
+		rooms:     map[string]*Room{},
+		lobbies:   map[string]map[string]*Client{},
+		reach:     map[string]*Client{},
+		netSecret: randBytes(32),
 	}
 }
 
@@ -87,6 +94,11 @@ type in struct {
 	Device  string          `json:"device"` // nearby_join: the label shown to others
 	Hidden  bool            `json:"hidden"` // nearby_join: see the list and send, but stay out of everyone else's list
 	Reason  string          `json:"reason"` // nearby_decline: "declined" or "busy"
+	Nets    []string        `json:"nets"`   // nearby_join: tokens from /api/net proving more networks this device is on
+	Pairs   []string        `json:"pairs"`  // nearby_join: tags of the devices this one is paired with
+	Lan     string          `json:"lan"`    // nearby_join: this device's id on the local network
+	Reach   string          `json:"reach"`  // nearby_invite: instead of to, the handle a device announced on the local network
+	Kind    string          `json:"kind"`   // nearby_invite: "" (files) or "pair"
 }
 
 func msg(v map[string]any) []byte {
@@ -98,11 +110,13 @@ func errMsg(code, text string) []byte {
 	return msg(map[string]any{"t": "error", "code": code, "message": text})
 }
 
-func randHex(n int) string {
+func randBytes(n int) []byte {
 	b := make([]byte, n)
 	_, _ = rand.Read(b)
-	return hex.EncodeToString(b)
+	return b
 }
+
+func randHex(n int) string { return hex.EncodeToString(randBytes(n)) }
 
 // handle routes one message from c. Never blocks: all sends are non-blocking.
 func (h *Hub) handle(c *Client, raw []byte) {

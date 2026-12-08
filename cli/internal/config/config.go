@@ -81,6 +81,37 @@ type Server struct {
 	Relay        bool   `json:"relay"`
 	MaxReceivers int    `json:"maxReceivers"`
 	Version      string `json:"version"` // empty on servers older than 2.1
+	// NetURLs are this server over IPv4 only and IPv6 only, for nearby network tokens (empty when not set up).
+	NetURLs []string `json:"netUrls"`
+}
+
+// NetTokens fetches a network token from each of the server's single-family addresses (see Server.NetURLs), so a
+// dual-stack device is listed with devices on its network that have only one of the two. Failures are skipped:
+// a network without IPv6 simply has no IPv6 token.
+func (s Server) NetTokens(ctx context.Context) []string {
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	out := make(chan string, len(s.NetURLs))
+	for _, u := range s.NetURLs {
+		go func() {
+			var tok struct{ Token string }
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(u, "/")+"/api/net", nil)
+			if err == nil {
+				if resp, err := http.DefaultClient.Do(req); err == nil {
+					_ = json.NewDecoder(http.MaxBytesReader(nil, resp.Body, 4096)).Decode(&tok)
+					resp.Body.Close()
+				}
+			}
+			out <- tok.Token
+		}()
+	}
+	var toks []string
+	for range s.NetURLs {
+		if t := <-out; t != "" {
+			toks = append(toks, t)
+		}
+	}
+	return toks
 }
 
 func (s Server) ICE() []webrtc.ICEServer {

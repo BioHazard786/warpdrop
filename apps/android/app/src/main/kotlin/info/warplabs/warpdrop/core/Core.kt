@@ -22,7 +22,12 @@ data class Settings(
     val nearbyVisible: Boolean = true,
     /** What other devices see; blank means the default ("Pixel 8 on Android"). */
     val deviceName: String = "",
+    /** Devices this one is paired with: they list each other on any network and send without a code. */
+    val pairs: List<PairedDevice> = emptyList(),
 )
+
+/** A pairing: [secret] authenticates transfers with [name]; [auto] accepts its files without asking. */
+data class PairedDevice(val secret: String, val name: String, val auto: Boolean = false, val added: Long = 0)
 
 interface SettingsStore {
     val settings: Flow<Settings>
@@ -36,18 +41,47 @@ interface WarpCore {
 
     /** Joins the same-network device list. [onIncoming] gets every transfer another device starts toward this one. */
     fun startNearby(settings: Settings, deviceName: String, visible: Boolean, onIncoming: (ReceiveSession) -> Unit): NearbySession
+
+    /** Pairs with a device anywhere: the session shows a code for the other device to enter. */
+    fun startPairCode(settings: Settings, deviceName: String): PairSession
+
+    /** The pairings every job uses. Call whenever they change; [onPaired] hears each new one, from either side. */
+    fun setPairs(pairs: List<PairedDevice>, onPaired: (secret: String, name: String) -> Unit)
+}
+
+// ---- pairing ----
+
+data class PairState(
+    /** Pairing with a code: what to type on the other device, and the link (for a QR). */
+    val code: String = "",
+    val link: String = "",
+    /** The 6-digit code both screens show. */
+    val sas: String = "",
+    /** The other device's name once paired. */
+    val peer: String = "",
+    val ended: Boolean = false,
+    val error: String? = null,
+)
+
+interface PairSession {
+    /** Who it is with, when picked from the list ("" for a code). */
+    val device: String
+    val state: StateFlow<PairState>
+    fun cancel()
 }
 
 // ---- nearby ----
 
 /** [direct]: also reachable straight over the local network (works with no internet); otherwise only through the server. */
-data class NearbyDevice(val id: String, val name: String, val direct: Boolean)
+data class NearbyDevice(val id: String, val name: String, val direct: Boolean, val paired: Boolean = false)
 
 data class NearbyState(
     val visible: Boolean = true,
     val devices: List<NearbyDevice> = emptyList(),
     /** "" when connected to the server's device list, otherwise why not (the local network still works). */
     val server: String = "",
+    /** On a VPN or proxy: devices on the same Wi-Fi may not find this one (paired devices still do). */
+    val vpn: Boolean = false,
 )
 
 interface NearbySession {
@@ -55,6 +89,8 @@ interface NearbySession {
     fun setVisible(visible: Boolean)
     /** Sends to a device in [NearbyState.devices]: no code, the receiver accepts first. */
     fun sendTo(files: List<PickedFile>, deviceId: String): SendSession
+    /** Asks a device in [NearbyState.devices] to pair; both screens show a code. */
+    fun pairWith(deviceId: String): PairSession
     fun stop()
 }
 
@@ -135,6 +171,12 @@ data class ReceiveState(
     val sender: String = "",
     /** Nearby transfers: the 6-digit code to compare with the sender's screen. */
     val sas: String = "",
+    /** The sender asks to pair rather than send files ([awaitingAnswer] while the user decides). */
+    val pairing: Boolean = false,
+    /** Pairing: done, with [sender]. */
+    val paired: Boolean = false,
+    /** The sender is one of our paired devices: no code to compare. */
+    val fromPaired: Boolean = false,
     val awaitingAnswer: Boolean = false,
     val received: Map<Int, Long> = emptyMap(),
     val done: Set<Int> = emptySet(),

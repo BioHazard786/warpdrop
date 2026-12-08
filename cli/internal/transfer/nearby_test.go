@@ -17,7 +17,7 @@ func sendNearby(ctx context.Context, cfg config.Config, srv config.Server, files
 	done := make(chan error, 1)
 	go func() {
 		for {
-			err := RunSendNearby(ctx, cfg, srv, files, "Laptop", h, invite)
+			err := RunSendNearby(ctx, cfg, srv, files, "Laptop", h, PairKey{}, invite)
 			if err == nil || !strings.Contains(err.Error(), "too many requests") {
 				done <- err
 				return
@@ -46,12 +46,12 @@ func TestNearbySendReceive(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
-	rcvLobby, err := nearby.Join(ctx, cfg, "Phone", false)
+	rcvLobby, err := nearby.Join(ctx, cfg, nearby.JoinOptions{Device: "Phone"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer rcvLobby.Close()
-	sndLobby, err := nearby.Join(ctx, cfg, "Laptop", false)
+	sndLobby, err := nearby.Join(ctx, cfg, nearby.JoinOptions{Device: "Laptop"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -99,7 +99,7 @@ func TestNearbySendReceive(t *testing.T) {
 				}
 			}
 		},
-	}, func(roomID, token string) error { return sndLobby.Invite(devs[0].ID, roomID, token) })
+	}, func(roomID, token string) error { return sndLobby.Invite(devs[0], roomID, token, false) })
 
 	select {
 	case err := <-rcvDone:

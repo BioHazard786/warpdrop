@@ -2,7 +2,12 @@ import { z } from "zod"
 import { registerSignaling } from "./device"
 
 const peerId = z.string().max(64)
-const nearbyDevice = z.object({ peer_id: peerId, device: z.string().max(128) })
+// pair: the tag of the pairing this client has with that device, when it is a paired one
+const nearbyDevice = z.object({
+  peer_id: peerId,
+  device: z.string().max(128),
+  pair: z.string().max(32).optional(),
+})
 const serverMsg = z.discriminatedUnion("t", [
   z.object({ t: z.literal("room_created"), room_id: z.string(), token: z.string() }),
   z.object({ t: z.literal("room_resumed"), room_id: z.string(), peers: z.array(peerId) }),
@@ -20,7 +25,13 @@ const serverMsg = z.discriminatedUnion("t", [
   z.object({ t: z.literal("relay_ticket"), peer_id: peerId, ticket: z.string() }),
   z.object({ t: z.literal("room_closed") }),
   // nearby lobby: devices on the same network
-  z.object({ t: z.literal("nearby_joined"), peer_id: peerId, devices: z.array(nearbyDevice) }),
+  // vpn: the server thinks this client's address belongs to a VPN, proxy or hosting network
+  z.object({
+    t: z.literal("nearby_joined"),
+    peer_id: peerId,
+    devices: z.array(nearbyDevice),
+    vpn: z.boolean().optional(),
+  }),
   z.object({ t: z.literal("nearby_peer"), peer: nearbyDevice }),
   z.object({ t: z.literal("nearby_peer_left"), peer_id: peerId }),
   z.object({
@@ -28,6 +39,7 @@ const serverMsg = z.discriminatedUnion("t", [
     peer: nearbyDevice,
     room_id: z.string().max(16),
     ticket: z.string().max(64),
+    kind: z.string().max(16).optional(), // "pair": to pair, not to receive files
   }),
   // a nearby room's invitee said no (or is busy); peer_id is the lobby id that was invited
   z.object({
@@ -128,6 +140,8 @@ const configSchema = z.object({
   relay: z.boolean(),
   maxReceivers: z.number(),
   version: z.string().optional(), // the server build; absent on servers older than 2.1
+  // IPv4-only and IPv6-only addresses of this server: fetching /api/net from each proves both of our networks
+  netUrls: z.array(z.string()).optional(),
 })
 export type AppConfig = z.infer<typeof configSchema>
 

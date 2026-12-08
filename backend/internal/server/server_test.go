@@ -453,3 +453,27 @@ func TestLobbyConnectionsHaveTheirOwnPool(t *testing.T) {
 	c.send(map[string]any{"t": "create_room", "v": 2}) // and it cannot be used to dodge the transfer cap
 	c.wantErr("bad_request")
 }
+
+func TestNetTokenIsReadableOnlyByTheSiteItself(t *testing.T) {
+	_, h := New(config.Config{AllowedOrigins: []string{"https://app.example.org"}}, nil)
+	for origin, want := range map[string]int{
+		"":                         http.StatusOK, // CLI and apps send none
+		"https://drop.example.com": http.StatusOK, // the site, asking its v4. host
+		"https://app.example.org":  http.StatusOK,
+		"https://evil.example":     http.StatusForbidden,
+		"https://example.com.evil": http.StatusForbidden,
+	} {
+		r := httptest.NewRequest("GET", "http://v4.drop.example.com/api/net", nil)
+		if origin != "" {
+			r.Header.Set("Origin", origin)
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != want {
+			t.Errorf("origin %q: got %d want %d", origin, w.Code, want)
+		}
+		if want == http.StatusOK && !strings.Contains(w.Body.String(), `"token"`) {
+			t.Errorf("origin %q: no token in %s", origin, w.Body)
+		}
+	}
+}

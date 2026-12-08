@@ -45,6 +45,9 @@ func main() {
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
+	if cfg.VPNSource != "" {
+		go s.VPN.Run(ctx, cfg.VPNSource)
+	}
 	go func() {
 		<-ctx.Done()
 		close(stop)

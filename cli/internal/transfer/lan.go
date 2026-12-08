@@ -28,7 +28,8 @@ var ErrBusy = errors.New("device is busy")
 
 // RunSendLAN offers files to the device at the other end of c. The code to compare is in the PeerView with
 // Status "waiting". It returns nil when the receiver got everything, and also when ctx was cancelled.
-func RunSendLAN(ctx context.Context, c net.Conn, peerName string, files []protocol.Source, device string, h SendHooks) error {
+// With pair set (a paired device) the pairing's secret authenticates the session and there is no code.
+func RunSendLAN(ctx context.Context, c net.Conn, peerName string, files []protocol.Source, device string, pair PairKey, h SendHooks) error {
 	if len(files) == 0 {
 		c.Close()
 		return errors.New("no files to send")
@@ -55,7 +56,7 @@ func RunSendLAN(ctx context.Context, c net.Conn, peerName string, files []protoc
 	t := protocol.NewLANTransport(c)
 	defer t.Close()
 	res := protocol.RunSender(ctx, t, protocol.SenderOptions{
-		RoomID: lanRoom, Device: device, Files: files,
+		RoomID: lanRoom, Device: device, Files: files, Secret: pair.Secret, Pair: pair.Tag,
 		OnProgress: func(idx int, b int64) { update(func(v *PeerView) { v.Sent, v.Status = prefix[idx]+b, "sending" }) },
 		OnFileDone: func(int) { update(func(v *PeerView) { v.FilesDone++ }) },
 		OnOffered:  func() { update(func(v *PeerView) { v.Status = "waiting" }) },
@@ -80,6 +81,9 @@ func RunSendLAN(ctx context.Context, c net.Conn, peerName string, files []protoc
 	err := failureErr(res)
 	if res.Reason == protocol.ReasonClosed && !handshook.Load() {
 		err = ErrBusy // closed before a word was said: ServeLAN turned us away
+	}
+	if res.Reason == protocol.ReasonAuthFailed && pair.Tag != "" {
+		err = ErrUnpaired
 	}
 	update(func(v *PeerView) { v.Status, v.Reason = "failed", err.Error() })
 	return err
@@ -111,23 +115,15 @@ func ReceiveLAN(ctx context.Context, c net.Conn, device string, sink protocol.Si
 		}
 	}
 	status("authenticating")
-	res := protocol.RunReceiver(ctx, t, protocol.ReceiverOptions{
-		RoomID: lanRoom, Device: device, Sink: ts, State: state,
-		OnOffer: func(files []protocol.NamedFile) bool {
-			offered = true
-			status("offered")
-			if h.OnSAS != nil && state.SAS != "" {
-				h.OnSAS(state.SAS)
-			}
-			ok := h.OnOffer(state.Sender, files)
-			if ok {
-				status("receiving")
-			}
-			return ok
-		},
-		OnProgress: h.OnProgress,
-		OnFileDone: h.OnFileDone,
+	o := h.options(state, func(s string) {
+		offered = offered || s == "offered"
+		status(s)
 	})
+	o.RoomID, o.Device, o.Sink = lanRoom, device, ts
+	if pair := o.OnPair; pair != nil { // a pairing request counts as asking the user, like an offer
+		o.OnPair = func(from, sas string) bool { offered = true; return pair(from, sas) }
+	}
+	res := protocol.RunReceiver(ctx, t, o)
 	switch res.Status {
 	case protocol.StatusDone:
 		protocol.WaitPeerClose(t, 2*time.Second) // let our final file_done reach the sender before we hang up
@@ -209,4 +205,36 @@ func (w timedWriter) Write(p []byte) error {
 	w.s.spent += time.Since(t)
 	w.s.bytes += int64(len(p))
 	return err
+}
+
+// RunPairLAN asks the device at the other end of c to pair: both screens show a code, the other side confirms.
+func RunPairLAN(ctx context.Context, c net.Conn, peerName, device string, h SendHooks) (Pairing, error) {
+	view := PeerView{ID: "lan", Device: peerName, Transport: "lan", Status: "authenticating"}
+	if h.OnPeer != nil {
+		h.OnPeer(view)
+	}
+	t := protocol.NewLANTransport(c)
+	defer t.Close()
+	secret, peer, res := protocol.RunPairSender(ctx, t, protocol.PairOptions{RoomID: lanRoom, Device: device,
+		OnSAS: func(sas string) {
+			view.SAS, view.Status = sas, "waiting"
+			if h.OnPeer != nil {
+				h.OnPeer(view)
+			}
+		}})
+	if res.Status == protocol.StatusDone {
+		view.Status = "done"
+	} else {
+		view.Status, view.Reason = "failed", failureErr(res).Error()
+	}
+	if h.OnPeer != nil {
+		h.OnPeer(view)
+	}
+	if res.Status != protocol.StatusDone {
+		if ctx.Err() != nil {
+			return Pairing{}, nil
+		}
+		return Pairing{}, failureErr(res)
+	}
+	return Pairing{Secret: secret, Peer: peer}, nil
 }

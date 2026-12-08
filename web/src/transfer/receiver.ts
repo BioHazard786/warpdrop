@@ -12,6 +12,7 @@ export type ReceiverStatus =
   | "negotiating" // WebRTC / relay
   | "authenticating"
   | "offered" // waiting for the user to accept
+  | "pairing" // the sender asks to pair: waiting for the user
   | "receiving"
   | "reconnecting" // lost transport mid-transfer, resuming
   | "done"
@@ -25,7 +26,18 @@ export type ReceiverEvent =
       reason?: string
       code?: string
     }
-  | { t: "offer"; files: (FileEntry & { safeName: string })[]; from: string; sas: string }
+  | {
+      t: "offer"
+      files: (FileEntry & { safeName: string })[]
+      from: string
+      sas: string
+      /** The tag of the pairing the sender proved: a paired device, no code. */
+      pair: string
+    }
+  /** The sender asks to pair; answer with respond(). sas is "" when words already proved who it is. */
+  | { t: "pair_request"; from: string; sas: string }
+  /** The pairing was made: keep the secret. */
+  | { t: "paired"; secret: string; from: string }
   | { t: "progress"; idx: number; bytes: number }
   | { t: "file_done"; idx: number }
 
@@ -40,6 +52,7 @@ const REASONS: Record<string, string> = {
   declined: "Declined",
   user: "The sender cancelled",
   auth_failed: "Wrong words: the secret did not match",
+  unpaired: "This device doesn't have that pairing any more. Pair the two again.",
   hash_mismatch: "The file arrived corrupted and was discarded",
   protocol_error: "Protocol error",
 }
@@ -49,6 +62,12 @@ const SERVER_ERRORS: Record<string, string> = {
   room_full: "This transfer already has the maximum number of receivers.",
   rate_limited: "Too many attempts. Wait a minute and try again.",
   unsupported_version: "This link was made by an incompatible Warpdrop version.",
+}
+
+/** This device's pairings, by tag: the secret ("" if unknown), and whether to accept its transfers unasked. */
+export interface PairLookup {
+  secret(tag: string): string
+  auto(tag: string): boolean
 }
 
 export class ReceiverClient {
@@ -70,12 +89,24 @@ export class ReceiverClient {
   private attempt = 0
   private ended = false
 
-  /** An empty `secret` with an invite `ticket` is a nearby transfer: no words, both screens show a code instead. */
-  constructor(roomId: string, secret: string, emit: (e: ReceiverEvent) => void, ticket = "") {
+  private pairs: PairLookup
+
+  /**
+   * An empty `secret` with an invite `ticket` is a nearby transfer: no words, both screens show a code instead,
+   * unless the sender is a paired device (found through `pairs`).
+   */
+  constructor(
+    roomId: string,
+    secret: string,
+    emit: (e: ReceiverEvent) => void,
+    ticket = "",
+    pairs: PairLookup = { secret: () => "", auto: () => false },
+  ) {
     this.roomId = roomId
     this.secret = secret
     this.ticketIn = ticket
     this.emit = emit
+    this.pairs = pairs
   }
 
   /** The user's answer to the file list. */
@@ -221,9 +252,21 @@ export class ReceiverClient {
         device: deviceName(),
         sink: this.sink,
         state: this.state,
+        pairSecret: (tag) => this.pairs.secret(tag),
+        onPair: (from, sas) => {
+          this.status("pairing")
+          this.emit({ t: "pair_request", from, sas })
+          return new Promise<boolean>((resolve) => (this.decide = resolve))
+        },
+        onPaired: (secret, from) => this.emit({ t: "paired", secret, from }),
         onOffer: (files, from) => {
+          const pair = this.state.pair
+          this.emit({ t: "offer", files, from, sas: this.state.sas, pair })
+          if (pair && this.pairs.auto(pair)) {
+            this.status("receiving", { transport: t.kind === "relay" ? "relay" : "rtc" })
+            return Promise.resolve(true)
+          }
           this.status("offered")
-          this.emit({ t: "offer", files, from, sas: this.state.sas })
           return new Promise<boolean>((resolve) => {
             this.decide = (accept) => {
               if (accept)
@@ -244,13 +287,15 @@ export class ReceiverClient {
       const r = await session.run()
       unregister()
       this.session = null
-      this.transport = null
       if (r.status === "done") {
+        // keep this.transport set meanwhile: the sender may close the room now, and that is not a failure
         await session.waitPeerClose(2000)
         return this.end("done")
       }
+      this.transport = null
       if (r.status === "failed") {
-        const reason = r.error ?? REASONS[r.reason] ?? r.reason
+        const unpaired = r.reason === "auth_failed" && !this.secret // a paired sender we have no pairing for
+        const reason = r.error ?? REASONS[unpaired ? "unpaired" : r.reason] ?? r.reason
         return this.end("failed", reason, r.reason)
       }
       if (this.attempt > MAX_RECONNECTS)

@@ -85,7 +85,15 @@ class AppController(
         _nearby.value = core.startNearby(s, nameOf(s), s.nearbyVisible, ::incoming)
     }
 
+    /** A pairing in progress (with a listed device, or with a code), shown as a dialog until closed. */
+    private val _pairing = MutableStateFlow<PairSession?>(null)
+    val pairing: StateFlow<PairSession?> = _pairing
+
     init {
+        // Go keeps the pairings too (every job uses them); a change also rejoins the device list with them
+        scope.launch {
+            settings.map { it.pairs }.distinctUntilChanged().collect { core.setPairs(it, ::addPair) }
+        }
         // The list lives on one server and shows one name. The saved settings load after the app has already
         // joined (with the defaults), and the user can change them later: either way, rejoin with the right ones.
         scope.launch {
@@ -123,6 +131,39 @@ class AppController(
         val s = runCatching { n.sendTo(files, deviceId) }.getOrNull() ?: return // the device may have just gone away
         _nearbySends.update { it + (deviceId to s) }
     }
+
+    /** Asks a device from [nearbyState] to pair; [pairing] follows it. */
+    fun pairWith(deviceId: String) {
+        val n = _nearby.value ?: return
+        _pairing.value?.cancel()
+        _pairing.value = runCatching { n.pairWith(deviceId) }.getOrNull()
+    }
+
+    /** Pairs with a device anywhere: [pairing] shows the code to enter there. */
+    fun pairWithCode() {
+        _pairing.value?.cancel()
+        _pairing.value = core.startPairCode(settings.value, deviceName.value)
+    }
+
+    fun closePairing() {
+        _pairing.value?.cancel()
+        _pairing.value = null
+    }
+
+    /** Keeps a new pairing (from either side). Pairing again with a device of the same name replaces the old one. */
+    private fun addPair(secret: String, name: String) {
+        scope.launch {
+            val s = settings.value
+            val others = s.pairs.filterNot { it.secret == secret || it.name.equals(name, ignoreCase = true) }
+            store.save(s.copy(pairs = listOf(PairedDevice(secret, name, added = System.currentTimeMillis())) + others))
+        }
+    }
+
+    fun forgetPair(p: PairedDevice) = saveSettings(settings.value.let { s -> s.copy(pairs = s.pairs.filterNot { it.secret == p.secret }) })
+
+    fun setPairAuto(p: PairedDevice, auto: Boolean) = saveSettings(settings.value.let { s ->
+        s.copy(pairs = s.pairs.map { if (it.secret == p.secret) it.copy(auto = auto) else it })
+    })
 
     /** Stops the nearby send to that device; its tile then reads Cancelled. */
     fun cancelNearby(deviceId: String) { _nearbySends.value[deviceId]?.cancel() }

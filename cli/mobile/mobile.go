@@ -9,8 +9,10 @@ import (
 	"fmt"
 	"mime"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"sync"
 	"time"
@@ -174,21 +176,25 @@ func (j *SendJob) run(ctx context.Context, l SendListener) error {
 	}
 	// a device on the local network is sent to directly, which also works with no internet
 	var lobby *nearby.Lobby
+	var d nearby.Device
+	var key transfer.PairKey
 	if j.nearby != nil {
-		d, ok := j.nearby.lookup(j.to)
+		var ok bool
+		d, ok = j.nearby.lookup(j.to)
 		if !ok {
 			return errors.New("that device is no longer on the list")
 		}
 		lobby = j.nearby.lobby()
+		key = pairKey(d.Pair)
 		if d.LAN != nil {
 			c, err := lan.Dial(ctx, *d.LAN)
 			if err == nil {
-				return transfer.RunSendLAN(ctx, c, d.Name, j.srcs, j.device, hooks)
+				return transfer.RunSendLAN(ctx, c, d.Name, j.srcs, j.device, key, hooks)
 			}
-			// nothing answers there: most likely a stale announcement from a device that is gone (killed
-			// without saying goodbye). Drop it so the list stops offering it; a live device is found again.
-			j.nearby.RemoveLANPeer(d.LAN.ID)
-			if !d.InLobby() || lobby == nil {
+			// nothing answers there: a VPN on either side keeps traffic off the local network, or the announcement
+			// is stale (the device was killed without saying goodbye). The server can still reach it.
+			if !d.Invitable() || lobby == nil {
+				j.nearby.RemoveLANPeer(d.LAN.ID) // most likely gone: stop offering it; a live device is found again
 				return err
 			}
 			l.OnStatus(err.Error() + ": using the server instead")
@@ -204,8 +210,8 @@ func (j *SendJob) run(ctx context.Context, l SendListener) error {
 	if lobby == nil {
 		return errors.New("not connected to the server's device list")
 	}
-	return transfer.RunSendNearby(ctx, cfg, srv, j.srcs, j.device, hooks, func(roomID, token string) error {
-		return lobby.Invite(j.to, roomID, token)
+	return transfer.RunSendNearby(ctx, cfg, srv, j.srcs, j.device, hooks, key, func(roomID, token string) error {
+		return lobby.Invite(d, roomID, token, false)
 	})
 }
 
@@ -225,9 +231,14 @@ type Offer struct {
 	from  string
 	sas   string
 	files []protocol.NamedFile
+	pair  string
 }
 
 func (o *Offer) Sender() string { return o.from }
+
+// Pair is the tag of the pairing the sender proved it holds ("" for any other sender): a paired device, whose
+// transfers the app may accept without asking.
+func (o *Offer) Pair() string { return o.pair }
 
 // SAS is the 6-digit code to show beside the offer for a nearby transfer; "" for a share-code transfer.
 func (o *Offer) SAS() string         { return o.sas }
@@ -249,6 +260,10 @@ type ReceiveListener interface {
 	OnOffer(offer *Offer) bool
 	OnProgress(idx int32, bytes int64)
 	OnFileDone(idx int32)
+	// OnPair: the sender asks to pair instead of sending files. sas is the code to compare ("" when it came with
+	// a pairing code). Return true to pair; OnPaired then gets the new pairing to store, and OnEnd follows.
+	OnPair(from, sas string) bool
+	OnPaired(secret, from string)
 	// OnEnd is the last call. err is "" when every file arrived and verified (or the job was cancelled).
 	OnEnd(err string)
 }
@@ -373,11 +388,16 @@ func (j *ReceiveJob) receive(ctx context.Context, roomID, secret, ticket string,
 func receiveHooks(l ReceiveListener) transfer.ReceiveHooks {
 	var mu sync.Mutex
 	var lastProgress time.Time
-	var sas string
+	var sas, pair string
+	ps, _ := currentPairs()
 	return transfer.ReceiveHooks{
-		OnStatus: l.OnStatus,
-		OnSAS:    func(s string) { sas = s },
-		OnOffer:  func(from string, files []protocol.NamedFile) bool { return l.OnOffer(&Offer{from, sas, files}) },
+		OnStatus:       l.OnStatus,
+		OnSAS:          func(s string) { sas = s },
+		OnPairedSender: func(tag string) { pair = tag },
+		OnOffer:        func(from string, files []protocol.NamedFile) bool { return l.OnOffer(&Offer{from, sas, files, pair}) },
+		PairSecret:     ps.Secret,
+		OnPair:         l.OnPair,
+		Paired:         func(p transfer.Pairing) { l.OnPaired(p.Secret, p.Peer) },
 		OnProgress: func(idx int, n int64) {
 			mu.Lock()
 			if time.Since(lastProgress) < progressEvery {
@@ -467,15 +487,16 @@ type NearbyListener interface {
 	// OnServer reports the server's list: err is "" once connected, otherwise why it is not (devices on the local
 	// network are still found and still work). Called again if the connection drops. There is no automatic retry.
 	OnServer(err string)
-	// OnInvite: a device wants to send to us through the server. Answer with ReceiveJob.StartNearby(roomID, ticket,
-	// ...), or NearbyJob.Decline.
-	OnInvite(deviceID, deviceName, roomID, ticket string)
+	// OnInvite: a device wants to send to us (kind "files") or to pair with us (kind "pair") through the server.
+	// pairTag is set when it is one of our paired devices (as the server says: the handshake proves it later).
+	// Answer with ReceiveJob.StartNearby(roomID, ticket, ...), or NearbyJob.Decline.
+	OnInvite(deviceID, deviceName, pairTag, kind, roomID, ticket string)
 	// OnEnd is the last call, after Stop. err is "" unless the job could not start.
 	OnEnd(err string)
 }
 
 // NearbyJob keeps this device in the same-network list. hidden = it still sees the others and can send, but is
-// not listed to them (so it cannot receive invites). Keep one running while the app is open.
+// listed only to its paired devices (so only they can invite it). Keep one running while the app is open.
 //
 // Devices come from two places that are merged into one list: the server (the same public network, works for
 // browsers too) and the local network itself (mDNS: direct TCP, faster, works offline). Go does the mDNS by default.
@@ -497,6 +518,12 @@ type NearbyJob struct {
 	lanCancel      context.CancelFunc
 	lanConns       map[string]context.CancelFunc // live direct receives, for CancelLAN
 	lanSeq         int
+	lanPort        int           // our direct-transfer port, 0 when not listening
+	lanLn          *lan.Listener // Go's own mDNS announcement (nil with external discovery)
+	beacons        map[string]lan.Peer
+	localNet       string // the app's Wi-Fi network for beacons ("" = Go finds it)
+	reach          string // our handle at the server, once joined
+	serverVPN      bool   // the server thinks our address is a VPN's
 }
 
 // LANHandler gives each direct connection its own listener and sink, so several devices can send at once.
@@ -514,9 +541,49 @@ func NewNearbyJob(server, device string, hidden bool) *NearbyJob {
 // UseExternalDiscovery turns off Go's own mDNS. Call it before Start and ListenLAN.
 func (j *NearbyJob) UseExternalDiscovery() { j.external = true }
 
-// AddLANPeer adds (or updates) a device found by the app's own discovery. id must be stable per device.
-func (j *NearbyJob) AddLANPeer(id, name, host string, port int32) {
-	p := lan.Peer{ID: id, Name: protocol.DisplayName(name), Addrs: []string{net.JoinHostPort(host, strconv.Itoa(int(port)))}}
+// SetLanID sets the id this device announces on the local network (with external discovery, the one the app
+// announces), so the server's list and the local one are merged exactly. Call it before Start.
+func (j *NearbyJob) SetLanID(id string) { j.id = id }
+
+// SetLocalNetwork tells the fallback discovery (UDP beacons) which network to use, as "192.168.1.23/24": Android
+// passes its Wi-Fi network because Go cannot read the interfaces there. Call it before Start.
+func (j *NearbyJob) SetLocalNetwork(cidr string) { j.localNet = cidr }
+
+// Reach is our handle at the server once connected (OnServer("")): with external discovery, add it to the
+// announcement as TXT "r", so devices that cannot connect directly (a VPN on either side) can still invite us.
+func (j *NearbyJob) Reach() string {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.reach
+}
+
+// VPN says whether this device looks like it is on a VPN (its tunnel, or the server's view of its address): devices
+// on the same Wi-Fi then may not see it, or reach it directly. Apps show a hint; paired devices still work.
+func (j *NearbyJob) VPN() bool {
+	j.mu.Lock()
+	v := j.serverVPN
+	j.mu.Unlock()
+	return v || (!j.external && lan.VPN())
+}
+
+// DevicePair is the pairing tag of device i, "" unless it is one of our paired devices.
+func (j *NearbyJob) DevicePair(i int32) string {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if i < 0 || int(i) >= len(j.devices) {
+		return ""
+	}
+	return j.devices[i].Pair
+}
+
+// AddLANPeer adds (or updates) a device found by the app's own discovery. id must be stable per device. reach is
+// its TXT "r" (its handle at the server, "" if none): it lets us invite the device through the server when a direct
+// connection fails.
+func (j *NearbyJob) AddLANPeer(id, name, host string, port int32, reach string) {
+	if !regexp.MustCompile(`^[0-9a-f]{32}$`).MatchString(reach) {
+		reach = ""
+	}
+	p := lan.Peer{ID: id, Name: protocol.DisplayName(name), Reach: reach, Addrs: []string{net.JoinHostPort(host, strconv.Itoa(int(port)))}}
 	if p.Name == "" {
 		p.Name = "device"
 	}
@@ -536,8 +603,18 @@ func (j *NearbyJob) RemoveLANPeer(id string) {
 // refresh rebuilds the merged list and tells the app.
 func (j *NearbyJob) refresh() {
 	j.mu.Lock()
-	peers := make([]lan.Peer, 0, len(j.peers))
-	for _, p := range j.peers {
+	all := map[string]lan.Peer{}
+	for id, p := range j.beacons {
+		all[id] = p
+	}
+	for id, p := range j.peers { // mDNS knows every address; the beacon may know the reach handle
+		if b, ok := all[id]; ok && p.Reach == "" {
+			p.Reach = b.Reach
+		}
+		all[id] = p
+	}
+	peers := make([]lan.Peer, 0, len(all))
+	for _, p := range all {
 		peers = append(peers, p)
 	}
 	j.devices = nearby.Merge(j.lobbyDevs, peers)
@@ -565,6 +642,26 @@ func (j *NearbyJob) run(ctx context.Context, l NearbyListener) error {
 	if err != nil {
 		return err
 	}
+	go func() { // fallback for networks that drop mDNS
+		var nets func() []netip.Prefix
+		if n, err := lan.ParseNet(j.localNet); err == nil {
+			nets = func() []netip.Prefix { return []netip.Prefix{n} }
+		}
+		client := "mobile"
+		_ = lan.Beacon(ctx, func() lan.Announce {
+			j.mu.Lock()
+			defer j.mu.Unlock()
+			return lan.Announce{ID: j.id, Name: j.device, Client: client, Reach: j.reach, Port: j.lanPort}
+		}, nets, func(ps []lan.Peer) {
+			j.mu.Lock()
+			j.beacons = make(map[string]lan.Peer, len(ps))
+			for _, p := range ps {
+				j.beacons[p.ID] = p
+			}
+			j.mu.Unlock()
+			j.refresh()
+		})
+	}()
 	if !j.external {
 		go func() {
 			// shortcut: if this network cannot do mDNS the list is just the server's; surface it if apps need to say so
@@ -594,7 +691,8 @@ func (j *NearbyJob) joinServer(ctx context.Context, cfg config.Config, l NearbyL
 		j.cb.Unlock()
 	}
 	for pause := time.Second; ctx.Err() == nil; pause = min(pause*2, 30*time.Second) {
-		lobby, err := nearby.Join(ctx, cfg, j.device, j.hidden)
+		ps, changed := currentPairs()
+		lobby, err := nearby.Join(ctx, cfg, nearby.JoinOptions{Device: j.device, Hidden: j.hidden, Pairs: ps.Tags(), LanID: j.id})
 		if err != nil {
 			if ctx.Err() == nil {
 				report(err.Error())
@@ -604,10 +702,14 @@ func (j *NearbyJob) joinServer(ctx context.Context, cfg config.Config, l NearbyL
 			j.mu.Lock()
 			j.l = lobby
 			j.lobbyDevs = lobby.Devices()
+			j.reach, j.serverVPN = lobby.Reach, lobby.VPN
+			if j.lanLn != nil {
+				j.lanLn.SetReach(lobby.Reach)
+			}
 			j.mu.Unlock()
 			report("")
 			j.refresh()
-			j.follow(ctx, lobby, l)
+			j.follow(ctx, lobby, l, changed)
 			if ctx.Err() == nil {
 				report("lost the connection to the server, reconnecting")
 			}
@@ -620,10 +722,14 @@ func (j *NearbyJob) joinServer(ctx context.Context, cfg config.Config, l NearbyL
 }
 
 // follow relays the lobby's events until its connection ends or ctx is done, then clears the server's part of the list.
-func (j *NearbyJob) follow(ctx context.Context, lobby *nearby.Lobby, l NearbyListener) {
+// New pairings end it too, so the caller rejoins with them (the server groups devices when they join).
+func (j *NearbyJob) follow(ctx context.Context, lobby *nearby.Lobby, l NearbyListener, pairsChanged <-chan struct{}) {
 	defer lobby.Close()
 	for {
 		select {
+		case <-pairsChanged:
+			lobby.Close() // Events closes, and the case below clears the list and returns
+			pairsChanged = nil
 		case e, ok := <-lobby.Events:
 			if !ok {
 				j.mu.Lock()
@@ -632,9 +738,13 @@ func (j *NearbyJob) follow(ctx context.Context, lobby *nearby.Lobby, l NearbyLis
 				j.refresh()
 				return
 			}
-			if e.Kind == "invite" {
+			if e.Kind == "invite" || e.Kind == "pair" {
+				kind := "files"
+				if e.Kind == "pair" {
+					kind = "pair"
+				}
 				j.cb.Lock()
-				l.OnInvite(e.Device.ID, e.Device.Name, e.RoomID, e.Ticket)
+				l.OnInvite(e.Device.ID, e.Device.Name, e.Device.Pair, kind, e.RoomID, e.Ticket)
 				j.cb.Unlock()
 				continue
 			}
@@ -720,11 +830,13 @@ func (j *NearbyJob) ListenLAN(h LANHandler) (int32, error) {
 		return 0, errors.New("a hidden device cannot receive")
 	}
 	var ln net.Listener
+	var mdns *lan.Listener
 	var err error
 	if j.external {
 		ln, err = net.Listen("tcp", ":0")
 	} else {
-		ln, err = lan.Listen(j.id, j.device, "mobile")
+		mdns, err = lan.Listen(j.id, j.device, "mobile")
+		ln = mdns
 	}
 	if err != nil {
 		return 0, err
@@ -735,6 +847,10 @@ func (j *NearbyJob) ListenLAN(h LANHandler) (int32, error) {
 		j.lanCancel() // replace an earlier listener
 	}
 	j.lanCancel = cancel
+	j.lanLn, j.lanPort = mdns, ln.Addr().(*net.TCPAddr).Port
+	if mdns != nil && j.reach != "" {
+		mdns.SetReach(j.reach)
+	}
 	j.mu.Unlock()
 	go transfer.ServeLAN(ctx, ln, func(c net.Conn) (bool, error) {
 		cctx, cancel := context.WithCancel(ctx)

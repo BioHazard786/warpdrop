@@ -64,6 +64,20 @@ type (
 		Pub    string `json:"pub"`
 		// Commit is set instead of Pub by a nearby sender: hex(SHA256(pub)), revealed later in Reveal.
 		Commit string `json:"commit,omitempty"`
+		// Pair is set by a sender that is paired with the receiver: the pairing's tag, so the receiver knows which
+		// long-term secret authenticates this session (no code to compare).
+		Pair string `json:"pair,omitempty"`
+		// Mode "pair" (sender only): this session pairs the two devices instead of sending files.
+		Mode string `json:"mode,omitempty"`
+	}
+	// PairOffer is a pairing sender's first frame after auth: the long-term secret both devices will keep.
+	PairOffer struct {
+		T      string `json:"t"`
+		Secret string `json:"secret"`
+	}
+	// PairOK is the receiver accepting the pairing.
+	PairOK struct {
+		T string `json:"t"`
 	}
 	Reveal struct {
 		T   string `json:"t"`
@@ -111,6 +125,8 @@ func NewHello(client, device, pubHex string) Hello {
 	return Hello{T: "hello", V: Version, Client: client, Device: device, Pub: pubHex}
 }
 func NewReveal(pubHex string) Reveal           { return Reveal{"reveal", pubHex} }
+func NewPairOffer(secret string) PairOffer     { return PairOffer{"pair", secret} }
+func NewPairOK() PairOK                        { return PairOK{"pair_ok"} }
 func NewAuth(mac string) Auth                  { return Auth{"auth", mac} }
 func NewManifest(f []FileEntry) Manifest       { return Manifest{"manifest", f} }
 func NewRequest(id int, off int64) Request     { return Request{"request", id, off} }
@@ -131,6 +147,7 @@ func Encode(f any) string {
 
 var (
 	hex16 = regexp.MustCompile(`^[0-9a-f]{16}$`)
+	hex32 = regexp.MustCompile(`^[0-9a-f]{32}$`)
 	hex64 = regexp.MustCompile(`^[0-9a-f]{64}$`)
 	// ErrBadFrame means the peer sent something outside the protocol: treat as protocol_error.
 	ErrBadFrame = errors.New("invalid frame")
@@ -163,8 +180,24 @@ func ParseFrame(text string) (any, error) {
 		}
 		keyOK := hex64.MatchString(m.Pub) && m.Commit == ""
 		commitOK := m.Pub == "" && hex64.MatchString(m.Commit)
-		if !(keyOK || commitOK) || len(m.Client) > 64 || len(m.Device) > 128 {
+		if !(keyOK || commitOK) || len(m.Client) > 64 || len(m.Device) > 128 ||
+			(m.Pair != "" && !hex32.MatchString(m.Pair)) || (m.Mode != "" && m.Mode != "pair") {
 			return nil, bad("hello fields")
+		}
+		return m, nil
+	case "pair":
+		var m PairOffer
+		if err := dec(&m); err != nil {
+			return nil, err
+		}
+		if !hex64.MatchString(m.Secret) {
+			return nil, bad("pair secret")
+		}
+		return m, nil
+	case "pair_ok":
+		var m PairOK
+		if err := dec(&m); err != nil {
+			return nil, err
 		}
 		return m, nil
 	case "reveal":

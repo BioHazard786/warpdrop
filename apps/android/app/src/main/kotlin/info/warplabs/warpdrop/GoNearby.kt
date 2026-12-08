@@ -1,7 +1,10 @@
 package info.warplabs.warpdrop
 
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.nsd.NsdManager
+import android.net.wifi.WifiManager
 import android.net.nsd.NsdServiceInfo
 import android.os.Build
 import info.warplabs.warpdrop.core.*
@@ -29,6 +32,10 @@ private const val SERVICE = "_warpdrop._tcp"
  * directly, with no server and no internet.
  *
  * The server fixes whether we are listed when we join, so toggling visibility rebuilds the whole session.
+ *
+ * Networks that drop mDNS are covered by the Go core's UDP beacons (it needs our Wi-Fi range, which Go cannot read
+ * on Android). Devices that see each other here but cannot connect (a VPN on either side) invite each other through
+ * the server, by the handle we announce as TXT "r".
  */
 @Suppress("DEPRECATION") // NsdManager.resolveService/host: the replacements need API 34, this app supports 29
 internal class GoNearbySession(
@@ -55,6 +62,12 @@ internal class GoNearbySession(
     private var resolver: Job? = null
     private val found = Channel<NsdServiceInfo>(Channel.UNLIMITED)
     private val peerOf = HashMap<String, String>() // NSD service name -> peer id, to forget a device that goes away
+    private var port = 0 // our announced direct-transfer port, 0 when hidden
+    private var announcedReach = ""
+    private val cm = context.getSystemService(ConnectivityManager::class.java)
+    // the beacons are broadcast, which many Wi-Fi drivers filter out unless an app holds this
+    private val multicast = context.applicationContext.getSystemService(WifiManager::class.java)
+        ?.createMulticastLock("warpdrop-nearby")?.apply { setReferenceCounted(false) }
 
     init { start(visible) }
 
@@ -68,25 +81,51 @@ internal class GoNearbySession(
         return GoSendSession(context, scope, files, settings, deviceName, j, d)
     }
 
+    override fun pairWith(deviceId: String): PairSession {
+        val j = synchronized(lock) { job } ?: error("not looking for devices")
+        val d = _state.value.devices.firstOrNull { it.id == deviceId } ?: error("that device is gone")
+        return GoPairSession(d.name).also { s ->
+            Mobile.newPairJob(settings.server, deviceName).also(s::bind).startNearby(j, deviceId, s)
+        }
+    }
+
     override fun stop() = synchronized(lock) { teardown() }
+
+    /** On a VPN: by the system's view, or by the server's (an address of a VPN or hosting network). */
+    private fun vpn(j: GoNearbyJob) =
+        cm?.getNetworkCapabilities(cm.activeNetwork)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true || j.vpn()
+
+    /** The Wi-Fi network as "192.168.1.23/24", for the beacons; "" when not on Wi-Fi. */
+    private fun wifiNet(): String {
+        val wifi = cm?.allNetworks?.firstOrNull { cm.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true }
+            ?: return ""
+        val a = cm.getLinkProperties(wifi)?.linkAddresses?.firstOrNull { it.address is Inet4Address } ?: return ""
+        return "${a.address.hostAddress}/${a.prefixLength}"
+    }
 
     private fun start(visible: Boolean) = synchronized(lock) {
         teardown()
         val j = Mobile.newNearbyJob(settings.server, deviceName, !visible)
         j.useExternalDiscovery()
+        j.setLanID(ownId) // so the server's list and ours merge exactly
+        j.setLocalNetwork(wifiNet())
         job = j
-        _state.value = NearbyState(visible = visible)
+        _state.value = NearbyState(visible = visible, vpn = vpn(j))
+        multicast?.acquire()
         j.start(Events(j))
         discover(j)
         if (visible) {
             // no port means nobody can reach us directly, but the server's list and sending still work
-            runCatching { j.listenLAN(LanRouter(j)) }.onSuccess { announce(it) }
+            runCatching { j.listenLAN(LanRouter(j)) }.onSuccess { port = it; announce(it, "") }
         }
     }
 
     private fun teardown() {
         job?.stop()
         job = null
+        port = 0
+        announcedReach = ""
+        multicast?.takeIf { it.isHeld }?.release()
         resolver?.cancel()
         registration?.let { runCatching { nsd.unregisterService(it) } }
         discovery?.let { runCatching { nsd.stopServiceDiscovery(it) } }
@@ -104,16 +143,26 @@ internal class GoNearbySession(
             if (!current()) return
             val devices = (0 until j.deviceCount()).mapNotNull { i ->
                 val id = j.deviceID(i)
-                if (id.isEmpty()) null else NearbyDevice(id, j.deviceName(i), j.deviceDirect(i))
+                if (id.isEmpty()) null else NearbyDevice(id, j.deviceName(i), j.deviceDirect(i), j.devicePair(i).isNotEmpty())
             }
             _state.update { it.copy(devices = devices) }
         }
 
         override fun onServer(err: String) {
-            if (current()) _state.update { it.copy(server = err) }
+            if (!current()) return
+            _state.update { it.copy(server = err, vpn = vpn(j)) }
+            // devices that hear us here but cannot connect (a VPN) invite us through the server by this handle
+            val reach = j.reach()
+            synchronized(lock) {
+                if (err.isEmpty() && port > 0 && reach != announcedReach && job === j) {
+                    registration?.let { runCatching { nsd.unregisterService(it) } }
+                    announce(port, reach)
+                }
+            }
         }
 
-        override fun onInvite(deviceID: String, deviceName: String, roomID: String, ticket: String) {
+        // a pairing request ("pair") is a receive too: the session asks the user, with the code to compare
+        override fun onInvite(deviceID: String, deviceName: String, pairTag: String, kind: String, roomID: String, ticket: String) {
             if (!current()) return
             val rj = Mobile.newReceiveJob(settings.server, this@GoNearbySession.deviceName, false)
             val s = GoReceiveSession(context, rj)
@@ -139,7 +188,8 @@ internal class GoNearbySession(
 
     // ---- NsdManager ----
 
-    private fun announce(port: Int) {
+    private fun announce(port: Int, reach: String) {
+        announcedReach = reach
         val info = NsdServiceInfo().apply {
             serviceName = ownId
             serviceType = SERVICE
@@ -148,6 +198,7 @@ internal class GoNearbySession(
             setAttribute("id", ownId)
             setAttribute("name", deviceName.take(100))
             setAttribute("client", "android")
+            if (reach.isNotEmpty()) setAttribute("r", reach)
         }
         val l = object : NsdManager.RegistrationListener {
             override fun onServiceRegistered(i: NsdServiceInfo) {}
@@ -193,6 +244,6 @@ internal class GoNearbySession(
         val addr = (if (Build.VERSION.SDK_INT >= 34) r.hostAddresses.let { l -> l.firstOrNull { it is Inet4Address } ?: l.firstOrNull() } else r.host)
             ?: return
         synchronized(peerOf) { peerOf[r.serviceName] = id }
-        j.addLANPeer(id, attr("name") ?: "device", addr.hostAddress?.substringBefore('%') ?: return, r.port)
+        j.addLANPeer(id, attr("name") ?: "device", addr.hostAddress?.substringBefore('%') ?: return, r.port, attr("r") ?: "")
     }
 }

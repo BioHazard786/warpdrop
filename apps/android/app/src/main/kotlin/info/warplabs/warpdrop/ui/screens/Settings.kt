@@ -25,6 +25,7 @@ import androidx.compose.ui.unit.dp
 import info.warplabs.warpdrop.AppController
 import info.warplabs.warpdrop.BuildConfig
 import info.warplabs.warpdrop.R
+import info.warplabs.warpdrop.core.PairedDevice
 import info.warplabs.warpdrop.core.Settings
 import info.warplabs.warpdrop.core.ThemeMode
 import info.warplabs.warpdrop.ui.*
@@ -33,6 +34,7 @@ import info.warplabs.warpdrop.ui.*
 fun SettingsTab(controller: AppController) {
     val settings by controller.settings.collectAsState()
     var dialog by remember { mutableStateOf<String?>(null) }
+    var pairDialog by remember { mutableStateOf<PairedDevice?>(null) }
     val save = controller::saveSettings
     // About and Licenses are pages pushed on top of Settings; back pops them one at a time.
     var page by rememberSaveable { mutableStateOf(Page.Settings) }
@@ -42,7 +44,14 @@ fun SettingsTab(controller: AppController) {
         when (p) {
             Page.About -> AboutPage(onBack = { page = Page.Settings }, onLicenses = { page = Page.Licenses })
             Page.Licenses -> LicensesPage(onBack = { page = Page.About })
-            Page.Settings -> SettingsPage(controller, settings, save, openDialog = { dialog = it }, onAbout = { page = Page.About })
+            Page.Settings -> SettingsPage(controller, settings, save, openDialog = { dialog = it }, onAbout = { page = Page.About }, onPair = { pairDialog = it })
+        }
+    }
+
+    // follow the stored pairing, so the switch reflects a change made in the dialog
+    pairDialog?.let { open -> settings.pairs.firstOrNull { it.secret == open.secret } }?.let { p ->
+        PairDialog(p, onDismiss = { pairDialog = null }, onAuto = { controller.setPairAuto(p, it) }) {
+            controller.forgetPair(p); pairDialog = null
         }
     }
 
@@ -60,8 +69,18 @@ fun SettingsTab(controller: AppController) {
 private enum class Page { Settings, About, Licenses }
 
 @Composable
-private fun SettingsPage(controller: AppController, settings: Settings, save: (Settings) -> Unit, openDialog: (String) -> Unit, onAbout: () -> Unit) {
+private fun SettingsPage(
+    controller: AppController, settings: Settings, save: (Settings) -> Unit, openDialog: (String) -> Unit, onAbout: () -> Unit,
+    onPair: (PairedDevice) -> Unit,
+) {
     TabScaffold("Settings") {
+        // paired devices list each other on any network and send without a code
+        Group("Paired devices", settings.pairs.map { p ->
+            Item(R.drawable.ic_link, p.name, if (p.auto) "Accepts files without asking" else "Asks before receiving") { onPair(p) }
+        } + listOfNotNull(
+            if (settings.pairs.isEmpty()) Item(R.drawable.ic_smartphone, "Pair a device on this Wi-Fi", "Long-press it under Send, Nearby", onClick = null) else null,
+            Item(R.drawable.ic_qr_code_scanner, "Pair with a code", "For a device on another network") { controller.pairWithCode() },
+        ))
         Group("Connection", listOf(
             Item(R.drawable.ic_dns, "Server", settings.server.ifBlank { "drop.warplabs.info (default)" }) { openDialog("server") },
             Item(R.drawable.ic_sync_alt, "Always use relay", "Skip the direct connection. Slower, but works on strict networks.",
@@ -151,6 +170,37 @@ private fun ServerDialog(current: String, onDismiss: () -> Unit, onSave: (String
         },
         confirmButton = { TextButton(onClick = { onSave(server.trim()) }) { Text("Save") } },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+    )
+}
+
+@Composable
+private fun PairDialog(p: PairedDevice, onDismiss: () -> Unit, onAuto: (Boolean) -> Unit, onForget: () -> Unit) {
+    var forgetting by remember { mutableStateOf(false) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        icon = { Glyph(R.drawable.ic_link) },
+        title = { Text(if (forgetting) "Forget ${p.name}?" else p.name) },
+        text = {
+            if (forgetting) Text("It will only see this device on the same network again, and sends will ask for a code. You can pair again any time.")
+            else Column {
+                Text("Paired devices see each other on any network and send without a code.")
+                Row(
+                    Modifier.fillMaxWidth().padding(top = 16.dp).selectable(p.auto, onClick = { onAuto(!p.auto) }, role = Role.Switch),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("Accept its files without asking", Modifier.weight(1f))
+                    IconSwitch(p.auto)
+                }
+            }
+        },
+        confirmButton = {
+            if (forgetting) TextButton(onClick = onForget) { Text("Forget") }
+            else TextButton(onClick = onDismiss) { Text("Done") }
+        },
+        dismissButton = {
+            if (forgetting) TextButton(onClick = { forgetting = false }) { Text("Cancel") }
+            else TextButton(onClick = { forgetting = true }) { Text("Forget") }
+        },
     )
 }
 

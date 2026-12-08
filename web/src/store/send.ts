@@ -4,6 +4,7 @@ import { newFiles } from "@/lib/files"
 import { peerFor } from "@/lib/nearby-status"
 import { SpeedMeter } from "@/lib/format"
 import { type PeerView, SenderRoom, type SenderEvent } from "@/transfer/sender"
+import type { PairKey } from "@/transfer/session"
 
 export interface PeerRow extends PeerView {
   speed: number
@@ -37,6 +38,7 @@ interface SendState {
   invite(
     device: { id: string; name: string },
     send: (roomId: string, token: string) => boolean,
+    pair?: { deviceId: string } & PairKey,
   ): void
   /** Nearby: stop waiting on an invite nobody has answered yet. */
   cancelInvite(deviceId: string): void
@@ -207,7 +209,7 @@ export const useSend = create<SendState>((set, get) => {
         [files[i]!],
       )
     },
-    invite(device, send) {
+    invite(device, send, pair) {
       const r = room
       if (!r || get().mode !== "nearby") return
       const stale = get()
@@ -226,7 +228,7 @@ export const useSend = create<SendState>((set, get) => {
         const ok = room === r && send(roomId, token)
         if (!ok) setInvite(device.id, "failed")
         return ok
-      })
+      }, pair)
     },
     cancelInvite: (id) => setInvite(id, "cancelled"),
     cancelPeer: (id) => room?.cancelPeer(id),

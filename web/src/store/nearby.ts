@@ -1,4 +1,6 @@
 import { create } from "zustand"
+import { findPair, usePairs } from "@/store/pairs"
+import { usePairing } from "@/store/pairing"
 import { useReceive } from "@/store/receive"
 import { useSend } from "@/store/send"
 import { deviceName, saveName } from "@/transfer/device"
@@ -21,6 +23,8 @@ interface NearbyState {
   /** What other devices see this one as. */
   name: string
   devices: NearbyDevice[]
+  /** The server thinks this device is behind a VPN or proxy: devices on the same Wi-Fi may not see it. */
+  vpn: boolean
   /** Someone picked this device and wants to send; the user has not answered yet. */
   incoming: Invite | null
   setVisible(v: boolean): void
@@ -34,6 +38,8 @@ interface NearbyState {
   decline(): void
   /** Invite `device` into the nearby share, starting one with `files` if none is running. */
   sendTo(device: NearbyDevice, files?: File[]): void
+  /** Ask `device` to pair with this one. */
+  pairWith(device: NearbyDevice): void
 }
 
 let lobby: NearbyLobby | null = null
@@ -43,27 +49,32 @@ export const useNearby = create<NearbyState>((set, get) => {
     let live = false // this lobby's socket has been open; only then does a drop clear the list
     // assigned after construction: Signaling reports "connecting" synchronously from inside the constructor
     let me: NearbyLobby | null = null
-    me = new NearbyLobby(!get().visible, {
-      // a replaced lobby (visibility toggle) may still report while closing: ignore it
-      devices: (devices) => lobby === me && set({ devices }),
-      open: (connected) => {
-        if (lobby !== me || connected === live) return
-        live = connected
-        set(connected ? { connected } : { connected, devices: [] })
+    const pairs = usePairs.getState().pairs.map((p) => p.tag)
+    me = new NearbyLobby(
+      { hidden: !get().visible, pairs },
+      {
+        // a replaced lobby (visibility toggle) may still report while closing: ignore it
+        devices: (devices) => lobby === me && set({ devices }),
+        open: (connected) => {
+          if (lobby !== me || connected === live) return
+          live = connected
+          set(connected ? { connected } : { connected, devices: [], vpn: false })
+        },
+        vpn: (vpn) => lobby === me && set({ vpn }),
+        invite: (i) => {
+          if (lobby !== me) return
+          // one at a time, and never over a transfer that is already running: say so, so the sender stops waiting
+          if (get().incoming || useReceive.getState().status !== "idle") me?.decline(i, "busy")
+          else set({ incoming: i })
+        },
       },
-      invite: (i) => {
-        if (lobby !== me) return
-        // one at a time, and never over a transfer that is already running: say so, so the sender stops waiting
-        if (get().incoming || useReceive.getState().status !== "idle") me?.decline(i, "busy")
-        else set({ incoming: i })
-      },
-    })
+    )
     lobby = me
   }
   const leave = () => {
     lobby?.close()
     lobby = null
-    set({ connected: false, devices: [] })
+    set({ connected: false, devices: [], vpn: false })
   }
   // the server fixes visibility and name at join time, so a change rejoins; the current list stays on screen until the new one arrives
   const rejoin = () => {
@@ -72,11 +83,23 @@ export const useNearby = create<NearbyState>((set, get) => {
     join()
     old.close()
   }
+  // the server groups devices by their pairings when they join: a new or forgotten pairing rejoins
+  let tags = usePairs
+    .getState()
+    .pairs.map((p) => p.tag)
+    .join()
+  usePairs.subscribe((s) => {
+    const now = s.pairs.map((p) => p.tag).join()
+    if (now === tags) return
+    tags = now
+    rejoin()
+  })
   return {
     visible: wasVisible(),
     name: deviceName(),
     connected: false,
     devices: [],
+    vpn: false,
     incoming: null,
     setVisible(visible) {
       try {
@@ -105,9 +128,22 @@ export const useNearby = create<NearbyState>((set, get) => {
       const send = useSend.getState()
       if (files?.length) send.start(files, true)
       else if (send.mode !== "nearby" || send.phase === "idle") return
+      const p = findPair(device.pair)
       useSend
         .getState()
-        .invite(device, (roomId, token) => lobby?.invite(device.id, roomId, token) ?? false)
+        .invite(
+          device,
+          (roomId, token) => lobby?.invite(device.id, roomId, token) ?? false,
+          p && { deviceId: device.id, tag: p.tag, secret: p.secret },
+        )
+    },
+    pairWith(device) {
+      usePairing
+        .getState()
+        .withDevice(
+          device.name,
+          (roomId, token) => lobby?.invite(device.id, roomId, token, "pair") ?? false,
+        )
     },
   }
 })

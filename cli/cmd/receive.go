@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -96,11 +97,12 @@ func runReceive(ctx context.Context, input string) error {
 			return errors.New("not a terminal: nearby transfers always ask before accepting, so they need one")
 		}
 		// show up on the local network (works with no internet) and, when the server is reachable, in its list
-		ln, lanErr := lan.Listen(lan.NewID(), deviceName(), "cli")
+		id := lan.NewID()
+		ln, lanErr := lan.Listen(id, deviceName(), "cli")
 		var lobby *nearby.Lobby
 		if online {
 			var lerr error
-			if lobby, lerr = joinNearby(ctx, cfg, false); lerr != nil {
+			if lobby, lerr = joinNearby(ctx, cfg, false, id); lerr != nil {
 				ui.PrintWarningf("Not listed on the server: %v", lerr)
 			} else {
 				defer lobby.Close()
@@ -116,6 +118,20 @@ func runReceive(ctx context.Context, input string) error {
 		if lanErr != nil && lobby == nil {
 			return errors.New("cannot be seen by anyone: no server and no local network")
 		}
+		reach := ""
+		if lobby != nil {
+			reach = lobby.Reach
+		}
+		if lanErr == nil {
+			ln.SetReach(reach)
+			port := ln.Addr().(*net.TCPAddr).Port
+			go func() { // also answer on networks that drop mDNS
+				_ = lan.Beacon(ctx, func() lan.Announce {
+					return lan.Announce{ID: id, Name: deviceName(), Client: "cli", Reach: reach, Port: port}
+				}, nil, func([]lan.Peer) {})
+			}()
+		}
+		vpnHint(lobby)
 		ui.PrintInfof("Visible as %s. Waiting for someone to send to you... (Ctrl-C to stop)", deviceName())
 		run = func(sink protocol.Sink, h transfer.ReceiveHooks) error {
 			return receiveNearby(ctx, cfg, srv, ln, lobby, sink, h)
@@ -145,8 +161,14 @@ func runReceive(ctx context.Context, input string) error {
 	var names []string
 	start := time.Now()
 	var sas string
-	err = run(sink, transfer.ReceiveHooks{
+	var auto bool // the sender is a paired device this one accepts automatically
+	pairs := loadPairs()
+	h := transfer.ReceiveHooks{
 		OnSAS: func(s string) { sas = s },
+		OnPairedSender: func(tag string) {
+			p, _ := pairs.Find(tag)
+			auto = p.Auto
+		},
 		OnStatus: func(status, tr string) {
 			switch status {
 			case "authenticating":
@@ -181,10 +203,16 @@ func runReceive(ctx context.Context, input string) error {
 			if sas != "" { // nearby: no code was typed, so the people compare these digits instead
 				ui.PrintInfof("Code %s: it must match the code on %s's screen", fmtSAS(sas), from)
 			}
+			if auto {
+				ui.PrintInfof("%s is a paired device set to accept automatically", from)
+				return true
+			}
 			return confirm(fmt.Sprintf("Receive %d file(s), %s, from %s?", len(fs), utils.FormatSize(total), from), sas == "")
 		},
 		OnProgress: func(idx int, b int64) { m.Update("receiving", prefix[idx]+b, total) },
-	})
+	}
+	pairHooks(&h)
+	err = run(sink, h)
 	m.Clear()
 	switch {
 	case ctx.Err() != nil: // Ctrl-C: the transfer was cancelled cleanly (partial files removed, sender told)

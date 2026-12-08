@@ -10,7 +10,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.layout.*
 import androidx.compose.ui.draw.alpha
@@ -130,7 +130,7 @@ private fun PickPage(controller: AppController, platform: Platform) {
                         SectionHeader("Send to nearby devices")
                         NearbyCard(
                             nearby, sends, ready = picked.isNotEmpty(),
-                            onPick = controller::sendNearby, onCancel = controller::cancelNearby,
+                            onPick = controller::sendNearby, onCancel = controller::cancelNearby, onPair = controller::pairWith,
                         )
                         // progress, speed and route for every device sent to, like the code share's receiver list
                         val rows by controller.nearbyReceivers.collectAsState()
@@ -188,8 +188,10 @@ private fun NearbyCard(
     ready: Boolean,
     onPick: (String) -> Unit,
     onCancel: (String) -> Unit,
+    onPair: (String) -> Unit,
 ) = SectionCard {
     var confirm by remember { mutableStateOf<NearbyDevice?>(null) }
+    var pair by remember { mutableStateOf<NearbyDevice?>(null) }
     if (nearby.devices.isEmpty()) {
         Column(Modifier.fillMaxWidth().padding(vertical = 16.dp), horizontalAlignment = Alignment.CenterHorizontally) {
             LoadingIndicator(Modifier.size(64.dp))
@@ -202,7 +204,7 @@ private fun NearbyCard(
                 key(d.id) {
                     val state = sends[d.id]?.state?.collectAsState()?.value
                     val tile = state?.let(::tileOf)
-                    DeviceTile(d, tile, enabled = ready || tile?.live == true) {
+                    DeviceTile(d, tile, enabled = ready || tile?.live == true, onLongClick = { if (!d.paired) pair = d }) {
                         if (tile?.live == true) confirm = d else onPick(d.id)
                     }
                 }
@@ -211,14 +213,31 @@ private fun NearbyCard(
     }
     Text(
         when {
-            !ready -> "Choose files, then tap a device. Tap more to send to several at once."
+            !ready -> "Choose files, then tap a device. Tap more to send to several at once. Long-press one to pair with it."
             nearby.server.isNotEmpty() -> "The server is unreachable, so only devices on this Wi-Fi show up."
             nearby.devices.isEmpty() -> "Open WarpDrop on another device on the same Wi-Fi. Nobody there? Use a code."
-            else -> "Tap a device to send. Tap it again to stop."
+            else -> "Tap a device to send, again to stop. Long-press one to pair: paired devices find each other anywhere."
         },
         style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
         modifier = Modifier.padding(top = 12.dp),
     )
+    if (nearby.vpn) Row(Modifier.padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Glyph(R.drawable.ic_lock, modifier = Modifier.size(16.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text(
+            "You're on a VPN. Devices on your Wi-Fi may not find this one, and transfers can be slower. Paired devices still find each other anywhere.",
+            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+    pair?.let { d ->
+        AlertDialog(
+            onDismissRequest = { pair = null },
+            icon = { Glyph(R.drawable.ic_link) },
+            title = { Text("Pair with ${deviceTitle(d.name).first}?") },
+            text = { Text("Paired devices see each other on any network, even behind a VPN, and send without a code. Pair only your own devices or ones you trust.") },
+            confirmButton = { TextButton({ onPair(d.id); pair = null }) { Text("Pair") } },
+            dismissButton = { TextButton({ pair = null }) { Text("Cancel") } },
+        )
+    }
     confirm?.let { d ->
         AlertDialog(
             onDismissRequest = { confirm = null },
@@ -250,13 +269,22 @@ private fun tileOf(s: SendState): Tile {
 }
 
 @Composable
-private fun DeviceTile(d: NearbyDevice, tile: Tile?, enabled: Boolean, onClick: () -> Unit) {
+private fun DeviceTile(d: NearbyDevice, tile: Tile?, enabled: Boolean, onLongClick: () -> Unit, onClick: () -> Unit) {
     val (title, platform) = deviceTitle(d.name)
     val haptics = LocalHapticFeedback.current
     val c = MaterialTheme.colorScheme
     Column(
         Modifier.width(88.dp).clip(RoundedCornerShape(20.dp))
-            .clickable(enabled = enabled, onClickLabel = if (tile?.live == true) "Stop sending to ${d.name}" else "Send to ${d.name}") {
+            // long-press pairs, so it works before any files are chosen
+            .combinedClickable(
+                onClickLabel = if (tile?.live == true) "Stop sending to ${d.name}" else "Send to ${d.name}",
+                onLongClickLabel = if (d.paired) null else "Pair with ${d.name}",
+                onLongClick = {
+                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                    onLongClick()
+                },
+            ) {
+                if (!enabled) return@combinedClickable
                 haptics.performHapticFeedback(HapticFeedbackType.ContextClick)
                 onClick()
             }
@@ -278,6 +306,10 @@ private fun DeviceTile(d: NearbyDevice, tile: Tile?, enabled: Boolean, onClick: 
                 )
             }
             DeviceAvatar(d.name, 50.dp)
+            if (d.paired) Box(
+                Modifier.align(Alignment.BottomStart).size(20.dp).background(c.secondaryContainer, CircleShape),
+                contentAlignment = Alignment.Center,
+            ) { Glyph(R.drawable.ic_link, "Paired", tint = c.onSecondaryContainer, modifier = Modifier.size(12.dp)) }
             if (tile?.done == true) Box(
                 Modifier.align(Alignment.BottomEnd).size(20.dp).background(c.primary, CircleShape),
                 contentAlignment = Alignment.Center,
@@ -285,7 +317,7 @@ private fun DeviceTile(d: NearbyDevice, tile: Tile?, enabled: Boolean, onClick: 
         }
         Text(title, style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Center, modifier = Modifier.padding(top = 8.dp))
         // how it is found is noise; what it is (Linux, Android, Firefox's OS) tells devices apart
-        AnimatedContent(tile?.label ?: platform.ifBlank { "Nearby" }, transitionSpec = { fadeIn() togetherWith fadeOut() }, label = "status") { label ->
+        AnimatedContent(tile?.label ?: if (d.paired) "Paired" else platform.ifBlank { "Nearby" }, transitionSpec = { fadeIn() togetherWith fadeOut() }, label = "status") { label ->
             Text(
                 label,
                 style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis,

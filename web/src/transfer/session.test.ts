@@ -8,7 +8,9 @@ import {
   type Result,
   SenderSession,
   type Sink,
+  runPairSender,
 } from "./session"
+import { pairTag } from "./handshake"
 import { MiB } from "./protocol"
 import { type MemoryTransport, memoryPair } from "./transport"
 
@@ -395,4 +397,116 @@ describe("a download that stops accepting data", () => {
     expect((rRes as { error?: string }).error).toMatch(/browser stopped accepting data/)
     expect(sRes).toMatchObject({ status: "failed", byPeer: true }) // the sender is told too, so it stops
   }, 10_000)
+})
+
+describe("pairing (PROTOCOL.md section 8)", () => {
+  /** Pair over a nearby session (no words): both sides see the same code, and both end with the same secret. */
+  async function pair(accept = true) {
+    const [st, rt] = memoryPair()
+    let senderSas = ""
+    let asked = { from: "", sas: "" }
+    let kept = { secret: "", from: "" }
+    const r = new ReceiverSession({
+      transport: rt,
+      roomId: ROOM,
+      secret: "",
+      device: "Phone",
+      sink: new MemSink(),
+      state: new ReceiveState(),
+      onOffer: async () => true,
+      onPair: async (from, sas) => ((asked = { from, sas }), accept),
+      onPaired: (secret, from) => (kept = { secret, from }),
+    })
+    const [sent, got] = await Promise.all([
+      runPairSender({
+        transport: st,
+        roomId: ROOM,
+        secret: "",
+        device: "Laptop",
+        onSas: (c) => (senderSas = c),
+      }),
+      r.run(),
+    ])
+    return { sent, got, senderSas, asked, kept }
+  }
+
+  it("pairs with a code on both screens, then sends to the paired device without one", async () => {
+    const p = await pair()
+    expect(p.got).toEqual({ status: "done" })
+    expect(p.sent).toMatchObject({ status: "paired", peer: "Phone" })
+    const secret = (p.sent as { secret: string }).secret
+    expect(p.kept).toEqual({ secret, from: "Laptop" })
+    expect(p.asked.from).toBe("Laptop")
+    expect(p.asked.sas).toMatch(/^\d{6}$/)
+    expect(p.asked.sas).toBe(p.senderSas)
+
+    // a paired send: the receiver has no words, finds the secret by the tag, and sees no code
+    const tag = await pairTag(secret)
+    const [st, rt] = memoryPair()
+    const state = new ReceiveState()
+    const sink = new MemSink()
+    const data = pattern(5000, 9)
+    let sas = "unset"
+    const s = new SenderSession({
+      transport: st,
+      roomId: ROOM,
+      secret: "",
+      device: "Laptop",
+      files: [fileFrom(0, "a.bin", data)],
+      pair: { tag, secret },
+      onSas: (c) => (sas = c),
+    })
+    const r = new ReceiverSession({
+      transport: rt,
+      roomId: ROOM,
+      secret: "",
+      device: "Phone",
+      sink,
+      state,
+      pairSecret: (t) => (t === tag ? secret : ""),
+      onOffer: async () => true,
+    })
+    const [sr, rr] = await Promise.all([s.run(), r.run()])
+    expect(sr).toEqual({ status: "done" })
+    expect(rr).toEqual({ status: "done" })
+    expect(state.pair).toBe(tag)
+    expect(state.sas).toBe("")
+    expect(sas).toBe("unset")
+    expect(sink.bytes(0)).toEqual(data)
+  })
+
+  it("a declined pairing leaves neither side with a secret", async () => {
+    const p = await pair(false)
+    expect(p.sent).toMatchObject({ status: "failed", reason: "declined", byPeer: true })
+    expect(p.got).toMatchObject({ status: "failed", reason: "declined" })
+    expect(p.kept.secret).toBe("")
+  })
+
+  it("a receiver that forgot the pairing refuses it instead of falling back to no authentication", async () => {
+    const secret = "11".repeat(32)
+    const [st, rt] = memoryPair()
+    const s = new SenderSession({
+      transport: st,
+      roomId: ROOM,
+      secret: "",
+      device: "Laptop",
+      files: [fileFrom(0, "a.bin", pattern(10))],
+      pair: { tag: await pairTag(secret), secret },
+    })
+    let offered = false
+    const r = new ReceiverSession({
+      transport: rt,
+      roomId: ROOM,
+      secret: "",
+      device: "Phone",
+      sink: new MemSink(),
+      state: new ReceiveState(),
+      pairSecret: () => "",
+      onOffer: async () => (offered = true),
+    })
+    const [sr, rr] = await Promise.all([s.run(), r.run()])
+    expect(sr).toMatchObject({ status: "failed", reason: "auth_failed", byPeer: true })
+    expect(rr).toMatchObject({ status: "failed", reason: "auth_failed" })
+    expect(offered).toBe(false)
+  })
 })

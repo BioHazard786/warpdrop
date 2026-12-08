@@ -4,6 +4,7 @@ import {
   commit,
   deriveKeys,
   mac,
+  newPairSecret,
   sas as sasCode,
   newEphemeral,
   toHex,
@@ -95,10 +96,23 @@ class Inbox {
   }
 }
 
-/** peerDevice is the name the peer put in its hello: a label for the UI, not covered by the MAC. sas is set in nearby mode only. */
+/**
+ * peerDevice is the name the peer put in its hello: a label for the UI, not covered by the MAC. sas is set in
+ * nearby mode only. pair is the tag of the pairing that authenticated the session; mode "pair" means the sender
+ * wants to pair rather than send files.
+ */
 type HandshakeOutcome =
-  | { ok: true; peerDevice: string; sas: string }
+  | { ok: true; peerDevice: string; sas: string; pair: string; mode: string }
   | { ok: false; result: Result }
+
+interface HsOpts {
+  /** Sender: the tag of the pairing whose secret is passed as `secret`. */
+  pair?: string
+  /** Sender: "pair" to pair instead of sending files. */
+  mode?: "pair"
+  /** Receiver without words: the secret of the pairing a paired sender names ("" if unknown). */
+  pairSecret?: (tag: string) => string | Promise<string>
+}
 const authFailed: HandshakeOutcome = {
   ok: false,
   result: { status: "failed", reason: "auth_failed", byPeer: false },
@@ -120,8 +134,10 @@ async function handshake(
   roomId: string,
   secret: string,
   device: string,
+  o: HsOpts = {},
 ): Promise<HandshakeOutcome> {
-  const nearby = secret === ""
+  let nearby = secret === ""
+  let pair = ""
   const deadline = Date.now() + HANDSHAKE_TIMEOUT_MS
   /** The next frame, which must be a `type`; otherwise the outcome to end with. */
   const expect = async <T extends Frame["t"]>(
@@ -136,20 +152,21 @@ async function handshake(
     return f.t === type ? (f as Extract<Frame, { t: T }>) : protocolFailed
   }
   const failure = (x: object): x is HandshakeOutcome => "ok" in x
-  const hello = (pub: string, commitHex?: string): Frame => ({
+  const hello = (pub: string, extra: Partial<Extract<Frame, { t: "hello" }>> = {}): Frame => ({
     t: "hello",
     v: PROTOCOL_V,
     client: "web/2",
     device,
     pub,
-    ...(commitHex ? { commit: commitHex } : {}),
+    ...extra,
   })
 
   const eph: Ephemeral = await newEphemeral()
   let peerDevice: string
   let peerPub: Uint8Array
+  let mode = o.mode ?? ""
   if (nearby && role === "sender") {
-    t.send(encodeFrame(hello("", await commit(eph.pub))))
+    t.send(encodeFrame(hello("", { commit: await commit(eph.pub), mode: o.mode })))
     const h = await expect("hello")
     if (failure(h)) return h
     if (h.v !== PROTOCOL_V || h.commit !== undefined) return protocolFailed
@@ -159,18 +176,35 @@ async function handshake(
   } else if (nearby) {
     const h = await expect("hello")
     if (failure(h)) return h
-    if (h.v !== PROTOCOL_V || h.commit === undefined) return protocolFailed
-    t.send(encodeFrame(hello(toHex(eph.pub)))) // only now: the sender is already bound to its key
-    const r = await expect("reveal")
-    if (failure(r)) return r
-    peerPub = fromHex(r.pub)
-    if ((await commit(peerPub)) !== h.commit) return protocolFailed
+    if (h.v !== PROTOCOL_V) return protocolFailed
+    mode = h.mode ?? ""
     peerDevice = h.device
+    if (h.commit === undefined) {
+      // a paired sender: authenticated by the pairing's secret, if this device still has it
+      if (!h.pair) return protocolFailed
+      secret = (await o.pairSecret?.(h.pair)) ?? ""
+      if (!secret) {
+        t.send(encodeFrame({ t: "cancel", reason: "auth_failed" })) // its key would not match ours either
+        return authFailed
+      }
+      nearby = false
+      pair = h.pair
+      t.send(encodeFrame(hello(toHex(eph.pub))))
+      peerPub = fromHex(h.pub)
+    } else {
+      t.send(encodeFrame(hello(toHex(eph.pub)))) // only now: the sender is already bound to its key
+      const r = await expect("reveal")
+      if (failure(r)) return r
+      peerPub = fromHex(r.pub)
+      if ((await commit(peerPub)) !== h.commit) return protocolFailed
+    }
   } else {
-    t.send(encodeFrame(hello(toHex(eph.pub))))
+    pair = o.pair ?? ""
+    t.send(encodeFrame(hello(toHex(eph.pub), { pair: o.pair, mode: o.mode })))
     const h = await expect("hello")
     if (failure(h)) return h
     if (h.v !== PROTOCOL_V || h.commit !== undefined) return protocolFailed
+    if (role === "receiver") mode = h.mode ?? ""
     peerDevice = h.device
     peerPub = fromHex(h.pub)
   }
@@ -196,7 +230,7 @@ async function handshake(
   if (role === "sender")
     t.send(encodeFrame({ t: "auth", mac: await mac(keys.authKey, "send", tr) }))
   await t.enableCrypto(keys.sessionKey, role)
-  return { ok: true, peerDevice, sas: nearby ? await sasCode(keys.authKey, tr) : "" }
+  return { ok: true, peerDevice, sas: nearby ? await sasCode(keys.authKey, tr) : "", pair, mode }
 }
 
 /** A peer-chosen device name, trimmed for display (same limits the sender applies to receiver names). */
@@ -232,6 +266,14 @@ export interface SenderOptions {
   onOffered?: () => void
   /** Nearby mode only (empty secret): the code to show; the receiver's screen must show the same one. */
   onSas?: (sas: string) => void
+  /** Sending to a paired device: its pairing authenticates the session (used instead of `secret`), no code. */
+  pair?: PairKey
+}
+
+/** A pairing as the protocol needs it: tag (what the other side looks it up by) and secret. */
+export interface PairKey {
+  tag: string
+  secret: string
 }
 
 export class SenderSession {
@@ -258,7 +300,16 @@ export class SenderSession {
 
   async run(): Promise<Result> {
     const inbox = new Inbox(this.t)
-    const hs = await handshake("sender", this.t, inbox, this.o.roomId, this.o.secret, this.o.device)
+    const p = this.o.pair
+    const hs = await handshake(
+      "sender",
+      this.t,
+      inbox,
+      this.o.roomId,
+      p ? p.secret : this.o.secret,
+      this.o.device,
+      { pair: p?.tag },
+    )
     if (!hs.ok) {
       this.finish(failHandshake(this.t, hs.result))
       return this.result
@@ -413,6 +464,8 @@ export class ReceiveState {
   accepted = false
   /** Nearby mode only: the 6-digit code to show beside the offer. */
   sas = ""
+  /** The tag of the pairing the sender proved (a paired device's transfer: no code), or "". */
+  pair = ""
   nextIdx = 0
   cur: {
     idx: number
@@ -442,6 +495,15 @@ export interface ReceiverOptions {
   onFileDone?: (idx: number) => void
   /** Overrides SINK_STALL_MS (tests). */
   sinkTimeoutMs?: number
+  /** Without words: the secret of the pairing a paired sender names, "" if this device does not have it. */
+  pairSecret?: (tag: string) => string | Promise<string>
+  /**
+   * The sender asks to pair instead of sending files: ask the user. `sas` is the code to compare ("" when the
+   * session was opened with words, which already prove who it is). Without this, pairing requests are declined.
+   */
+  onPair?: (from: string, sas: string) => Promise<boolean>
+  /** The pairing was made: keep `secret` (and `from`, the other device's name). */
+  onPaired?: (secret: string, from: string) => void
 }
 
 export class ReceiverSession {
@@ -480,6 +542,7 @@ export class ReceiverSession {
       this.o.roomId,
       this.o.secret,
       this.o.device,
+      { pairSecret: this.o.pairSecret },
     )
     if (!hs.ok) {
       this.resolve(failHandshake(this.t, hs.result))
@@ -487,6 +550,11 @@ export class ReceiverSession {
     }
     this.sender = senderName(hs.peerDevice)
     this.st.sas = hs.sas
+    this.st.pair = hs.pair
+    if (hs.mode === "pair") {
+      this.resolve(await receivePairing(this.t, inbox, this.o, this.sender, hs.sas))
+      return this.result
+    }
     let last = Date.now()
     const watchdog = setInterval(() => {
       const busy =
@@ -606,6 +674,77 @@ export class ReceiverSession {
     this.st.cur = null
     this.resolve({ status: "failed", reason, byPeer: false, error })
     this.t.close()
+  }
+}
+
+// ------------------------------------------------------------------ pairing (PROTOCOL.md section 8)
+const fail = (reason: CancelReason, byPeer: boolean): Result => ({
+  status: "failed",
+  reason,
+  byPeer,
+})
+
+/** The receiving side of a pairing session, after the handshake: the offer, the user's answer, pair_ok. */
+async function receivePairing(
+  t: Transport,
+  inbox: Inbox,
+  o: ReceiverOptions,
+  from: string,
+  sas: string,
+): Promise<Result> {
+  const w = await inbox.next(HANDSHAKE_TIMEOUT_MS)
+  if (w === null || w === undefined) return (t.close(), { status: "closed" })
+  const f = typeof w === "string" ? parseFrame(w) : null
+  if (f?.t === "cancel") return (t.close(), fail(f.reason, true))
+  if (f?.t !== "pair") return failHandshake(t, fail("protocol_error", false))
+  // the sender sends nothing more until we answer: anything that arrives meanwhile means it gave up
+  let gone = false
+  const peerEnd = inbox.next(24 * 3600_000).then(() => void (gone = true))
+  const yes = o.onPair ? await o.onPair(from, sas) : false
+  if (gone) return (t.close(), fail("user", true))
+  if (!yes) {
+    t.send(encodeFrame({ t: "cancel", reason: "declined" }))
+    t.close()
+    return fail("declined", false)
+  }
+  o.onPaired?.(f.secret, from)
+  t.send(encodeFrame({ t: "pair_ok" }))
+  await Promise.race([peerEnd, new Promise((r) => setTimeout(r, 2000))]) // let pair_ok reach the sender first
+  t.close()
+  return { status: "done" }
+}
+
+export interface PairSenderOptions {
+  transport: Transport
+  roomId: string
+  /** Share-code words, or "" to compare a code. */
+  secret: string
+  device: string
+  onSas?: (sas: string) => void
+}
+
+/** Ask the device at the other end to pair. On success, the new pairing's secret and the other device's name. */
+export async function runPairSender(
+  o: PairSenderOptions,
+): Promise<{ status: "paired"; secret: string; peer: string } | Result> {
+  const t = o.transport
+  const inbox = new Inbox(t)
+  const hs = await handshake("sender", t, inbox, o.roomId, o.secret, o.device, { mode: "pair" })
+  if (!hs.ok) return failHandshake(t, hs.result)
+  if (hs.sas) o.onSas?.(hs.sas)
+  const secret = newPairSecret()
+  t.send(encodeFrame({ t: "pair", secret }))
+  for (;;) {
+    const w = await inbox.next(24 * 3600_000) // the other user may take a while to answer
+    if (w === null || w === undefined) return { status: "closed" }
+    if (typeof w !== "string") continue
+    const f = parseFrame(w)
+    if (f?.t === "pair_ok") {
+      t.close()
+      return { status: "paired", secret, peer: senderName(hs.peerDevice) }
+    }
+    if (f?.t === "cancel") return (t.close(), fail(f.reason, true))
+    if (!f) return failHandshake(t, fail("protocol_error", false))
   }
 }
 

@@ -80,4 +80,5 @@ fun WarpApp(controller: AppController, platform: Platform) {
             }
         }
     }
+    PairingDialog(controller, platform)
 }

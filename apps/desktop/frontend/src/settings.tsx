@@ -1,5 +1,6 @@
 import { IconBrandGithub, IconFolder } from "@tabler/icons-react"
 import { useEffect, useState } from "react"
+import { PairedList } from "@/components/paired-devices"
 import { Section } from "@/components/section"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent } from "@/components/ui/card"
@@ -23,6 +24,7 @@ export const SHORTCUTS: [string[], string][] = [
 /** Device name, download folder and server, saved by the engine; then shortcuts and the version. */
 export function SettingsPage() {
   const saved = useApp((s) => s.settings)
+  const pairs = useApp((s) => s.pairs)
   const version = useApp((s) => s.version)
   const [form, setForm] = useState(saved)
   useEffect(() => setForm(saved), [saved]) // the engine's answer may arrive after this page opens
@@ -109,6 +111,12 @@ export function SettingsPage() {
         </Card>
       </Section>
 
+      <PairedList
+        pairs={pairs}
+        onAuto={(tag, on) => void actions.setPairAuto(tag, on)}
+        onForget={(tag) => void actions.forgetPair(tag)}
+        onPairWithCode={() => void actions.pairWithCode()}
+      />
       <Section title="Keyboard shortcuts">
         <ul className="flex flex-col divide-y rounded-xl border">
           {SHORTCUTS.map(([keys, what]) => (

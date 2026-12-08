@@ -22,6 +22,7 @@ type vectors struct {
 		Frame   string
 	}
 	Xxhash64 []struct{ Input, Xxhash64 string }
+	Pair     struct{ Secret, Tag string }
 }
 
 func hx(t *testing.T, s string) []byte {
@@ -51,6 +52,14 @@ func TestNearbyVectorsMatchNodeAndWebCrypto(t *testing.T) {
 	}
 	if got := SAS(ks.Auth, hx(t, n.Transcript)); got != n.Sas {
 		t.Fatalf("sas %s, want %s", got, n.Sas)
+	}
+}
+
+func TestPairTagMatchesWebCrypto(t *testing.T) {
+	var v vectors
+	fixture(t, "crypto-vectors", &v)
+	if got := PairTag(v.Pair.Secret); got != v.Pair.Tag || PairTag("nope") != "" {
+		t.Fatalf("pair tag %q, want %q", got, v.Pair.Tag)
 	}
 }
 

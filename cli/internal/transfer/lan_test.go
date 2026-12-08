@@ -25,7 +25,7 @@ func lanSend(ctx context.Context, t *testing.T, addr string, data []byte, h Send
 	if err != nil {
 		t.Fatal(err)
 	}
-	return RunSendLAN(ctx, c, "Phone", []protocol.Source{source(0, "a.bin", data)}, "Laptop", h)
+	return RunSendLAN(ctx, c, "Phone", []protocol.Source{source(0, "a.bin", data)}, "Laptop", PairKey{}, h)
 }
 
 // Two devices transfer a file over plain TCP with no server, and both screens show the same code.
@@ -136,7 +136,7 @@ func BenchmarkLANTransfer(b *testing.B) {
 			b.Fatal(err)
 		}
 		name := fmt.Sprintf("b%d.bin", i)
-		if err := RunSendLAN(ctx, c, "Phone", []protocol.Source{source(0, name, data)}, "Laptop", SendHooks{}); err != nil {
+		if err := RunSendLAN(ctx, c, "Phone", []protocol.Source{source(0, name, data)}, "Laptop", PairKey{}, SendHooks{}); err != nil {
 			b.Fatal(err)
 		}
 		if err := <-ended; err != nil {
@@ -146,3 +146,42 @@ func BenchmarkLANTransfer(b *testing.B) {
 }
 
 func isTimeout(err error) bool { ne, ok := err.(net.Error); return ok && ne.Timeout() }
+
+// Pair over the local network, then send to the paired device: no code, and the receiver knows who it is.
+func TestLANPairThenSendPaired(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sink, err := NewDiskSink(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sink.Close()
+	var mine Pairing
+	var from string
+	ended := make(chan error, 4)
+	serve(ctx, ln, sink, ReceiveHooks{
+		OnPair:         func(string, string) bool { return true },
+		Paired:         func(p Pairing) { mine = p },
+		PairSecret:     func(tag string) string { return map[string]string{protocol.PairTag(mine.Secret): mine.Secret}[tag] },
+		OnPairedSender: func(tag string) { from = tag },
+		OnOffer:        func(string, []protocol.NamedFile) bool { return true },
+	}, ended)
+
+	c, _ := net.Dial("tcp", ln.Addr().String())
+	theirs, err := RunPairLAN(ctx, c, "Phone", "Laptop", SendHooks{})
+	if err != nil || <-ended != nil || theirs.Secret == "" || theirs.Secret != mine.Secret || theirs.Peer != "Phone" || mine.Peer != "Laptop" {
+		t.Fatalf("pairing: %v %+v %+v", err, theirs, mine)
+	}
+	key := PairKey{Tag: protocol.PairTag(theirs.Secret), Secret: theirs.Secret}
+	c, _ = net.Dial("tcp", ln.Addr().String())
+	var sas string
+	err = RunSendLAN(ctx, c, "Phone", []protocol.Source{source(0, "a.bin", pattern(1000, 2))}, "Laptop", key,
+		SendHooks{OnPeer: func(v PeerView) { sas += v.SAS }})
+	if err != nil || <-ended != nil || from != key.Tag || sas != "" {
+		t.Fatalf("paired send: %v from %q sas %q", err, from, sas)
+	}
+}

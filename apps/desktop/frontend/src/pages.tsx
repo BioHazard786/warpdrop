@@ -25,6 +25,7 @@ import { Item, ItemActions, ItemContent, ItemDescription, ItemMedia, ItemTitle }
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { FileList } from "@/components/file-list"
 import { NearbyDevices, type TileStatus } from "@/components/nearby-devices"
+import { PairingPanel } from "@/components/paired-devices"
 import { Orb } from "@/components/orb"
 import { PeerRow } from "@/components/peer-row"
 import { Section } from "@/components/section"
@@ -50,7 +51,7 @@ import { Progress } from "@/components/ui/progress"
 import { formatBytes, formatCode, formatETA, formatSpeed, SpeedMeter } from "@/lib/format"
 import { cn } from "@/lib/utils"
 import { Pulse } from "~/components/loading-ui/pulse"
-import { ChromeCheck } from "~/components/effects"
+import { ChromeCheck } from "@/components/chrome-check"
 import type { Transfer } from "~/api"
 import { actions, useApp } from "~/store"
 
@@ -160,7 +161,7 @@ type Filter = "all" | "send" | "receive"
 
 /** Totals, what's running, and what already happened, newest first. Lives as long as the app does. */
 export function ActivityPage() {
-  const all = useApp((s) => s.transfers)
+  const all = useApp((s) => s.transfers).filter((t) => t.kind !== "pair" && !t.pairing) // pairings aren't transfers
   const [filter, setFilter] = useState<Filter>("all")
   const [, tick] = useState(0)
   useEffect(() => {
@@ -282,7 +283,7 @@ function tile(t: Transfer | undefined): TileStatus | undefined {
 
 /** Pick files once, then tap any number of devices: each tap is its own transfer with its own ring. */
 export function NearbyPage() {
-  const { devices, visible, device, staged, transfers, hidden } = useApp()
+  const { devices, visible, device, staged, transfers, hidden, vpn } = useApp()
   const sends = transfers.filter((t) => t.kind === "send" && t.nearby && !hidden.includes(t.id))
   const latest = (id: string) => sends.find((t) => t.to === id) // newest first
   const total = staged.files.reduce((n, f) => n + f.size, 0)
@@ -317,6 +318,8 @@ export function NearbyPage() {
         visible={visible}
         connected
         self={device}
+        vpn={vpn}
+        onPair={(d) => void actions.pairWith(d as never)}
         status={(d) => tile(latest(d.id))}
         onPick={(d) => {
           const t = latest(d.id)
@@ -582,6 +585,61 @@ export function ReceivePage({ t }: { t: Transfer }) {
   const from = t.peer
   const n = `${fs.length} ${fs.length === 1 ? "file" : "files"}`
 
+  if (t.pairing && (t.status === "offered" || t.status === "done")) {
+    const done = t.status === "done"
+    return (
+      <div className="flex flex-col items-start gap-6">
+        {done ? (
+          <ChromeCheck />
+        ) : (
+          <div className="flex size-12 items-center justify-center rounded-2xl bg-foreground text-background">
+            <IconLink className="size-6" />
+          </div>
+        )}
+        <div className="flex flex-col gap-2">
+          <h1 className="font-serif text-2xl tracking-tight text-balance sm:text-3xl">
+            {done ? `Paired with ${from || "the other device"}` : `${from || "A device"} wants to pair with this one`}
+          </h1>
+          <p className="text-pretty text-muted-foreground">
+            {done
+              ? "You'll see each other on any network now, and transfers between you need no code."
+              : "Paired devices see each other on any network, even behind a VPN, and send without a code. Only pair with your own devices or ones you trust."}
+          </p>
+        </div>
+        {!done && t.sas && (
+          <Card className="self-stretch">
+            <CardContent className="flex flex-col gap-2">
+              <span className="font-mono text-xs tracking-wider text-muted-foreground uppercase">
+                Check this code with {from || "the other device"}
+              </span>
+              <p
+                className="font-pixel text-5xl leading-none tabular-nums sm:text-6xl"
+                aria-label={`Pairing code ${formatCode(t.sas).replace(" ", ", ")}`}
+              >
+                {formatCode(t.sas)}
+              </p>
+              <p className="text-xs text-muted-foreground">It must match the code on their screen. If it doesn't, decline.</p>
+            </CardContent>
+          </Card>
+        )}
+        {done ? (
+          <Button variant="outline" onClick={actions.dismissReceived}>
+            Done
+          </Button>
+        ) : (
+          <div className="flex flex-wrap gap-2">
+            <Button onClick={() => actions.respond(t.id, true)}>
+              <IconLink data-icon="inline-start" /> Pair
+            </Button>
+            <Button variant="outline" onClick={() => actions.respond(t.id, false)}>
+              Decline
+            </Button>
+          </div>
+        )}
+      </div>
+    )
+  }
+
   if (t.status === "failed" || t.status === "declined" || t.status === "cancelled") {
     const declined = t.status === "declined"
     return (
@@ -596,7 +654,13 @@ export function ReceivePage({ t }: { t: Transfer }) {
         </div>
         <div className="flex flex-col gap-2">
           <h1 className="font-serif text-2xl tracking-tight text-balance sm:text-3xl">
-            {declined ? "You declined the files" : t.status === "cancelled" ? "Transfer cancelled" : "Transfer failed"}
+            {declined
+              ? t.pairing
+                ? "You declined the pairing"
+                : "You declined the files"
+              : t.status === "cancelled"
+                ? "Transfer cancelled"
+                : "Transfer failed"}
           </h1>
           <p className="text-pretty text-muted-foreground">
             {declined
@@ -682,6 +746,14 @@ export function ReceivePage({ t }: { t: Transfer }) {
           {formatBytes(t.total)} in total
           {t.transport && <TransportBadge transport={t.transport as "rtc" | "relay" | "lan"} />}
         </p>
+        {t.paired && (
+          <Marker className="text-xs">
+            <MarkerIcon>
+              <IconLink />
+            </MarkerIcon>
+            <MarkerContent>From one of your paired devices: no code to check.</MarkerContent>
+          </Marker>
+        )}
       </div>
 
       {!offered && (
@@ -787,5 +859,30 @@ function Stopped({ t }: { t: Transfer }) {
       </div>
       <Button onClick={() => actions.hide([t.id])}>Start over</Button>
     </div>
+  )
+}
+
+/** The pairing this device started (the newest one still on screen), as one dialog through to its end. */
+export function PairingDialog() {
+  const { transfers, hidden } = useApp()
+  const t = transfers.find((x) => x.kind === "pair" && !hidden.includes(x.id))
+  const phase = !t || t.status === "cancelled" ? "idle" : !t.done ? "waiting" : t.status === "done" ? "done" : "failed"
+  return (
+    <PairingPanel
+      p={{
+        phase,
+        device: t?.nearby ? t.peer : "",
+        code: t?.code ?? "",
+        link: t?.link ?? "",
+        sas: t?.sas ?? "",
+        peer: t?.peer ?? "",
+        error: t?.error || "The pairing failed.",
+      }}
+      onClose={() => {
+        if (!t) return
+        if (!t.done) void actions.cancel(t.id)
+        actions.hide([t.id])
+      }}
+    />
   )
 }

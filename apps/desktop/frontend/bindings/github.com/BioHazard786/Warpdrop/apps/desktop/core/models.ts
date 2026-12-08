@@ -9,11 +9,30 @@ export interface Device {
      * also reachable straight over the local network
      */
     "direct": boolean;
+
+    /**
+     * one of our paired devices: the pairing's tag
+     */
+    "pair"?: string;
 }
 
 export interface File {
     "name": string;
     "size": number;
+}
+
+/**
+ * PairedDevice is a pairing as the UI sees it: never the secret.
+ */
+export interface PairedDevice {
+    "tag": string;
+    "name": string;
+
+    /**
+     * accept its files without asking
+     */
+    "auto": boolean;
+    "added": number;
 }
 
 /**
@@ -46,6 +65,12 @@ export interface State {
     "server": string;
     "devices": Device[] | null;
     "transfers": Transfer[] | null;
+
+    /**
+     * VPN: this device looks like it is on a VPN or proxy (devices on the same Wi-Fi may not see it).
+     */
+    "vpn": boolean;
+    "pairs": PairedDevice[] | null;
 }
 
 /**
@@ -55,7 +80,7 @@ export interface Transfer {
     "id": string;
 
     /**
-     * send | receive
+     * send | receive | pair (this device asked another to pair)
      */
     "kind": string;
 
@@ -100,6 +125,16 @@ export interface Transfer {
      * unix ms
      */
     "started": number;
+
+    /**
+     * Pairing: a receive whose sender asks to pair instead of sending files (Peer is who, SAS the code to compare).
+     */
+    "pairing": boolean;
+
+    /**
+     * Paired: a receive from one of our paired devices, so there is no code to compare.
+     */
+    "paired": boolean;
 
     /**
      * Paths are where received files were saved, by file index: a clash gets "name (1).ext", so not always Files' names.

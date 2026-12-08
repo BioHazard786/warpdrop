@@ -2,6 +2,7 @@ import { CliBox } from "@/components/cli-box"
 import { Dropzone } from "@/components/dropzone"
 import { FileList } from "@/components/file-list"
 import { NearbyList } from "@/components/nearby-list"
+import { PairedDevices } from "@/components/paired-devices"
 import { PeerRow } from "@/components/peer-row"
 import { Section } from "@/components/section"
 import { Share } from "@/components/share-card"
@@ -186,6 +187,7 @@ function NearbyTab() {
       )}
       <NearbyList />
       {room && <Receivers title="Transfers" />}
+      <PairedDevices />
       {room && (
         <StopButton
           onStop={s.reset}

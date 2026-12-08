@@ -25,6 +25,44 @@ type ReceiveHooks struct {
 	OnOffer    func(from string, files []protocol.NamedFile) bool // from: the sender's device name
 	OnProgress func(idx int, bytes int64)
 	OnFileDone func(idx int)
+	// OnPairedSender: the sender proved it is the paired device with this tag; called just before OnOffer
+	// (apps use it to accept automatically).
+	OnPairedSender func(tag string)
+	// PairSecret finds a pairing's secret by its tag, so paired devices are authenticated without a code.
+	PairSecret func(tag string) string
+	// OnPair asks the user whether to pair with the sender (sas: the code to compare, "" after share-code words);
+	// Paired then gets the new pairing. nil turns pairing requests down.
+	OnPair func(from, sas string) bool
+	Paired func(p Pairing)
+}
+
+// options turns the hooks into the protocol's receiver options; status reports "offered"/"receiving" on transport kind.
+func (h ReceiveHooks) options(state *protocol.ReceiveState, status func(string)) protocol.ReceiverOptions {
+	o := protocol.ReceiverOptions{
+		State:      state,
+		OnProgress: h.OnProgress,
+		OnFileDone: h.OnFileDone,
+		PairSecret: h.PairSecret,
+		OnPair:     h.OnPair,
+		OnOffer: func(files []protocol.NamedFile) bool {
+			status("offered")
+			if h.OnSAS != nil && state.SAS != "" {
+				h.OnSAS(state.SAS)
+			}
+			if h.OnPairedSender != nil && state.Pair != "" {
+				h.OnPairedSender(state.Pair)
+			}
+			ok := h.OnOffer(state.Sender, files)
+			if ok {
+				status("receiving")
+			}
+			return ok
+		},
+	}
+	if h.Paired != nil {
+		o.Paired = func(secret, from string) { h.Paired(Pairing{Secret: secret, Peer: from}) }
+	}
+	return o
 }
 
 var serverErrors = map[string]string{
@@ -105,22 +143,9 @@ func runReceive(ctx context.Context, cfg config.Config, srv config.Server, roomI
 			return err
 		}
 		c.status("authenticating", t.Kind())
-		res := protocol.RunReceiver(ctx, t, protocol.ReceiverOptions{
-			RoomID: roomID, Secret: secret, Device: device, Sink: sink, State: state,
-			OnOffer: func(files []protocol.NamedFile) bool {
-				c.status("offered", t.Kind())
-				if h.OnSAS != nil && state.SAS != "" {
-					h.OnSAS(state.SAS)
-				}
-				ok := h.OnOffer(state.Sender, files)
-				if ok {
-					c.status("receiving", t.Kind())
-				}
-				return ok
-			},
-			OnProgress: h.OnProgress,
-			OnFileDone: h.OnFileDone,
-		})
+		o := h.options(state, func(s string) { c.status(s, t.Kind()) })
+		o.RoomID, o.Secret, o.Device, o.Sink = roomID, secret, device, sink
+		res := protocol.RunReceiver(ctx, t, o)
 		if res.Status == protocol.StatusDone {
 			protocol.WaitPeerClose(t, 2*time.Second) // let our final file_done reach the sender before we hang up
 		}

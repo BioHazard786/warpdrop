@@ -28,6 +28,7 @@ export default async function globalSetup() {
       // tests create many rooms from one IP; throttle the relay so transfers last long enough to interrupt
       RATE_LIMIT_SCALE: "100",
       RELAY_MAX_MBPS: "40",
+      VPN_ASN_DB: "off", // no download of the VPN network table in tests
     },
   })
   for (let i = 0; i < 100; i++) {

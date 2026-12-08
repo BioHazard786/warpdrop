@@ -107,7 +107,13 @@ class AppControllerTest {
         val sentTo = mutableListOf<String>()
         override fun setVisible(visible: Boolean) { listed = visible }
         override fun sendTo(files: List<PickedFile>, deviceId: String) = FakeSend().also { sentTo += deviceId }
+        override fun pairWith(deviceId: String): PairSession = FakePair(deviceId)
         override fun stop() { stopped = true }
+    }
+
+    private class FakePair(override val device: String) : PairSession {
+        override val state = MutableStateFlow(PairState())
+        override fun cancel() { state.value = state.value.copy(ended = true) }
     }
 
     private class FakeCore : WarpCore {
@@ -123,6 +129,13 @@ class AppControllerTest {
         val receives = mutableListOf<Pair<String, FakeReceive>>()
         override fun startSend(files: List<PickedFile>, settings: Settings, deviceName: String) = FakeSend().also { sends += it }
         override fun startReceive(code: String, settings: Settings, deviceName: String) = FakeReceive().also { receives += code to it }
+        override fun startPairCode(settings: Settings, deviceName: String): PairSession = FakePair("")
+        var pairs: List<PairedDevice> = emptyList()
+        var onPaired: (String, String) -> Unit = { _, _ -> }
+        override fun setPairs(pairs: List<PairedDevice>, onPaired: (secret: String, name: String) -> Unit) {
+            this.pairs = pairs
+            this.onPaired = onPaired
+        }
     }
 
     private val store = object : SettingsStore {
@@ -274,5 +287,22 @@ class AppControllerTest {
         core.receives[0].second.cancel()
         advanceUntilIdle()
         assertFalse(c.busy.value)
+    }
+
+    @Test fun aNewPairingIsKeptAndHandedToTheCore() = runTest {
+        val core = FakeCore()
+        val c = controller(core)
+        advanceUntilIdle()
+        core.onPaired("ab".repeat(32), "Laptop")
+        advanceUntilIdle()
+        assertEquals(listOf("Laptop"), c.settings.value.pairs.map { it.name })
+        assertEquals(c.settings.value.pairs, core.pairs) // and Go gets the new list
+        // pairing again with the same device replaces the old pairing instead of adding a second one
+        core.onPaired("cd".repeat(32), "laptop")
+        advanceUntilIdle()
+        assertEquals(listOf("cd".repeat(32)), c.settings.value.pairs.map { it.secret })
+        c.forgetPair(c.settings.value.pairs.single())
+        advanceUntilIdle()
+        assertEquals(emptyList<PairedDevice>(), core.pairs)
     }
 }

@@ -149,6 +149,20 @@ export async function sas(authKey: Uint8Array, t: Uint8Array): Promise<string> {
   return String(new DataView(sig.buffer).getUint32(0) % 1_000_000).padStart(6, "0")
 }
 
+/** A new pairing's long-term secret: 32 random bytes, hex. */
+export const newPairSecret = (): string => toHex(crypto.getRandomValues(new Uint8Array(32)))
+
+/** Names a pairing to the server and in hellos without revealing it: hex(HMAC-SHA256(secret, "warpdrop/2/pair-tag")[:16]). */
+export async function pairTag(secret: string): Promise<string> {
+  if (!/^[0-9a-f]{64}$/.test(secret)) return ""
+  const sig = await subtle.sign(
+    "HMAC",
+    await hmacKey(fromHex(secret), "sign"),
+    enc.encode("warpdrop/2/pair-tag"),
+  )
+  return toHex(new Uint8Array(sig).subarray(0, 16))
+}
+
 /** Relay frame cipher for one direction. dir: 1 = sender→receiver, 2 = receiver→sender. */
 export class FrameCipher {
   private counter = 0n

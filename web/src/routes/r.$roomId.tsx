@@ -1,3 +1,4 @@
+import { ChromeCheck } from "@/components/chrome-check"
 import { FileList } from "@/components/file-list"
 import { Orb } from "@/components/orb"
 import { Section } from "@/components/section"
@@ -22,6 +23,7 @@ import {
   IconCircleDashed,
   IconDownload,
   IconInfoCircle,
+  IconLink,
   IconX,
 } from "@tabler/icons-react"
 import { Link, createFileRoute } from "@tanstack/react-router"
@@ -71,11 +73,19 @@ function ReceivePage() {
         </div>
         <div className="flex flex-col gap-2">
           <h1 className="font-serif text-2xl tracking-tight text-balance sm:text-3xl">
-            {declined ? "You declined the files" : "Transfer failed"}
+            {declined
+              ? r.pairing
+                ? "You declined the pairing"
+                : "You declined the files"
+              : r.pairing
+                ? "Pairing failed"
+                : "Transfer failed"}
           </h1>
           <p className="text-pretty text-muted-foreground">
             {declined
-              ? "Nothing was downloaded, and the sender has been told."
+              ? r.pairing
+                ? "The devices are not paired, and the other device has been told."
+                : "Nothing was downloaded, and the sender has been told."
               : (r.reason ?? "Something went wrong.")}
           </p>
         </div>
@@ -98,12 +108,69 @@ function ReceivePage() {
     )
   }
 
+  if (r.pairing && (r.status === "done" || r.status === "pairing")) {
+    const done = r.status === "done"
+    return (
+      <div className="flex flex-col items-start gap-6">
+        {done ? (
+          <ChromeCheck />
+        ) : (
+          <div className="flex size-12 items-center justify-center rounded-2xl bg-foreground text-background">
+            <IconLink className="size-6" />
+          </div>
+        )}
+        <div className="flex flex-col gap-2">
+          <h1 className="font-serif text-2xl tracking-tight text-balance sm:text-3xl">
+            {done
+              ? `Paired with ${r.from || "the other device"}`
+              : `${r.from || "A device"} wants to pair with this one`}
+          </h1>
+          <p className="text-pretty text-muted-foreground">
+            {done
+              ? "You'll see each other on any network now, and transfers between you need no code."
+              : "Paired devices see each other on any network, even behind a VPN, and send without a code. Only pair with your own devices or ones you trust."}
+          </p>
+        </div>
+        {!done && r.sas && (
+          <Card className="self-stretch">
+            <CardContent className="flex flex-col gap-2">
+              <span className="font-mono text-xs tracking-wider text-muted-foreground uppercase">
+                Check this code with {r.from || "the other device"}
+              </span>
+              <p
+                className="font-pixel text-5xl leading-none tabular-nums sm:text-6xl"
+                aria-label={`Pairing code ${formatCode(r.sas).replace(" ", ", ")}`}
+              >
+                {formatCode(r.sas)}
+              </p>
+              <p className="text-xs text-muted-foreground">
+                It must match the code on their screen. If it doesn't, decline.
+              </p>
+            </CardContent>
+          </Card>
+        )}
+        {done ? (
+          <Link to="/" className={buttonVariants({ variant: "outline" })}>
+            Send files
+          </Link>
+        ) : (
+          <div className="flex flex-wrap gap-2">
+            <Button onClick={() => r.respond(true)}>
+              <IconLink data-icon="inline-start" /> Pair
+            </Button>
+            <Button variant="outline" onClick={() => r.respond(false)}>
+              Decline
+            </Button>
+          </div>
+        )}
+      </div>
+    )
+  }
+
   if (r.status === "done") {
     return (
       <div className="flex flex-col items-start gap-6">
-        <div className="flex size-12 items-center justify-center rounded-2xl bg-foreground text-background">
-          <IconCheck className="size-6" />
-        </div>
+        <ChromeCheck />
         <div className="flex flex-col gap-2">
           <h1 className="font-serif text-2xl tracking-tight text-balance sm:text-3xl">
             Received {r.files.length} {r.files.length === 1 ? "file" : "files"}
@@ -179,6 +246,14 @@ function ReceivePage() {
           {formatBytes(r.total)} in total
           {r.transport && <TransportBadge transport={r.transport} />}
         </p>
+        {r.pair && (
+          <Marker className="text-xs">
+            <MarkerIcon>
+              <IconLink />
+            </MarkerIcon>
+            <MarkerContent>From one of your paired devices: no code to check.</MarkerContent>
+          </Marker>
+        )}
       </div>
 
       {!offered && (

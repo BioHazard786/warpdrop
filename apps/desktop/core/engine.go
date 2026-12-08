@@ -17,7 +17,8 @@ import (
 type Device struct {
 	ID     string `json:"id"`
 	Name   string `json:"name"`
-	Direct bool   `json:"direct"` // also reachable straight over the local network
+	Direct bool   `json:"direct"`         // also reachable straight over the local network
+	Pair   string `json:"pair,omitempty"` // one of our paired devices: the pairing's tag
 }
 
 type File struct {
@@ -28,7 +29,7 @@ type File struct {
 // Transfer is everything the UI shows about one send or receive.
 type Transfer struct {
 	ID        string `json:"id"`
-	Kind      string `json:"kind"`   // send | receive
+	Kind      string `json:"kind"`   // send | receive | pair (this device asked another to pair)
 	Status    string `json:"status"` // listening | connecting | authenticating | waiting | offered | sending | receiving | done | failed | declined | cancelled
 	Peer      string `json:"peer"`
 	Nearby    bool   `json:"nearby"`    // sent to a device picked from the list: no code, and Peer is known from the start
@@ -43,6 +44,10 @@ type Transfer struct {
 	Error     string `json:"error"`
 	Done      bool   `json:"done"`
 	Started   int64  `json:"started"` // unix ms
+	// Pairing: a receive whose sender asks to pair instead of sending files (Peer is who, SAS the code to compare).
+	Pairing bool `json:"pairing"`
+	// Paired: a receive from one of our paired devices, so there is no code to compare.
+	Paired bool `json:"paired"`
 	// Paths are where received files were saved, by file index: a clash gets "name (1).ext", so not always Files' names.
 	Paths []string `json:"paths"`
 }
@@ -56,6 +61,9 @@ type State struct {
 	Server    string     `json:"server"` // "" when connected to the server's device list
 	Devices   []Device   `json:"devices"`
 	Transfers []Transfer `json:"transfers"`
+	// VPN: this device looks like it is on a VPN or proxy (devices on the same Wi-Fi may not see it).
+	VPN   bool           `json:"vpn"`
+	Pairs []PairedDevice `json:"pairs"`
 }
 
 // Config holds the defaults; anything saved on the Settings page wins over them.
@@ -90,6 +98,8 @@ type Engine struct {
 	nearby    *mobile.NearbyJob
 	serverErr string
 	devices   []Device
+	vpn       bool
+	pairs     []storedPair
 	transfers map[string]*rec
 	order     []string
 	seq       int
@@ -115,6 +125,7 @@ func New(c Config, emit func(event string, data any)) (*Engine, error) {
 	}
 	e.server, e.device, e.sink = eff.Server, eff.Device, sink
 	e.loadHistory()
+	e.loadPairs()
 	return e, nil
 }
 
@@ -186,10 +197,11 @@ func (e *Engine) State() State {
 	defer e.mu.Unlock()
 	set := e.saved
 	set.Device, set.Dir = e.device, e.sink.Dir()
-	s := State{Version: Version, Settings: set, Device: e.device, Dir: e.sink.Dir(), Visible: e.visible, Server: e.serverErr, Devices: append([]Device{}, e.devices...), Transfers: []Transfer{}}
+	s := State{Version: Version, Settings: set, Device: e.device, Dir: e.sink.Dir(), Visible: e.visible, Server: e.serverErr, Devices: append([]Device{}, e.devices...), Transfers: []Transfer{}, VPN: e.vpn}
 	for _, id := range e.order {
 		s.Transfers = append(s.Transfers, e.transfers[id].t)
 	}
+	s.Pairs = e.pairsLocked()
 	return s
 }
 
@@ -225,7 +237,7 @@ type nearbyEvents struct {
 func (l *nearbyEvents) OnDevices() {
 	ds := make([]Device, l.n.DeviceCount())
 	for i := range ds {
-		ds[i] = Device{ID: l.n.DeviceID(int32(i)), Name: l.n.DeviceName(int32(i)), Direct: l.n.DeviceDirect(int32(i))}
+		ds[i] = Device{ID: l.n.DeviceID(int32(i)), Name: l.n.DeviceName(int32(i)), Direct: l.n.DeviceDirect(int32(i)), Pair: l.n.DevicePair(int32(i))}
 	}
 	l.e.mu.Lock()
 	if l.e.nearby != l.n { // a stale job (visibility was toggled)
@@ -238,18 +250,21 @@ func (l *nearbyEvents) OnDevices() {
 }
 
 func (l *nearbyEvents) OnServer(err string) {
+	vpn := l.n.VPN() // this machine's tunnel, or the server's view of our address
 	l.e.mu.Lock()
 	cur := l.e.nearby == l.n
 	if cur {
-		l.e.serverErr = err
+		l.e.serverErr, l.e.vpn = err, vpn
 	}
 	l.e.mu.Unlock()
 	if cur {
 		l.e.emit("server", err)
+		l.e.emit("vpn", vpn)
 	}
 }
 
-func (l *nearbyEvents) OnInvite(_, _, roomID, ticket string) {
+// OnInvite: files or a pairing request; either way a receive, which asks the user (OnOffer or OnPair).
+func (l *nearbyEvents) OnInvite(_, _, _, _, roomID, ticket string) {
 	r := &receiver{e: l.e}
 	r.begin()
 	server, device, sink := l.e.conn()
@@ -497,9 +512,17 @@ func (r *receiver) OnOffer(o *mobile.Offer) bool {
 		fs[i] = File{Name: o.Name(int32(i)), Size: o.Size(int32(i))}
 	}
 	id := r.cur
+	if r.e.autoAccept(o.Pair()) { // a paired device trusted to send without asking
+		r.e.update(id, func(x *rec) {
+			x.t.Peer, x.t.Paired, x.t.Files, x.t.Total, x.t.Status = o.Sender(), true, fs, sum(fs), "receiving"
+			x.prefix = prefixes(fs)
+		})
+		return true
+	}
 	var ch chan bool
 	r.e.update(id, func(x *rec) {
 		x.t.Peer, x.t.SAS, x.t.Files, x.t.Total, x.t.Status = o.Sender(), o.SAS(), fs, sum(fs), "offered"
+		x.t.Paired = o.Pair() != ""
 		x.prefix, ch = prefixes(fs), x.decide
 	})
 	if ch == nil {

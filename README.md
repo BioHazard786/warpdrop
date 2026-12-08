@@ -17,6 +17,8 @@ AirDrop, minus the walled garden. Send files device to device: browser, terminal
 
 **Same Wi-Fi?** Open WarpDrop on both devices, tap the other one, accept, check that the 6-digit codes match. Native apps (CLI, Android, desktop) don't even need the internet for this; they find each other over mDNS and talk directly.
 
+**Your own devices?** Pair them once (tap **Pair** on the web, long-press a device on Android, `warpdrop pair` in a terminal). After that they find each other on any network, even behind a VPN, and send without a code.
+
 **Anywhere else?** Send, get a code, hand it over:
 
 ```bash
@@ -45,7 +47,8 @@ The fine print: anyone you give the full code to gets the files. That's not a bu
 - Folders: zip them.
 - Over ~2,300 files in one go: zip them. Sensing a theme?
 - Safari keeps the whole transfer in memory, so stay under ~1 GB there. Chrome, Edge and Firefox stream to disk and don't care.
-- Nearby on guest Wi-Fi with client isolation. Use a code.
+- Nearby on guest Wi-Fi with client isolation. Use a code, or pair your devices.
+- A VPN gives a device a different public address, so strangers' devices on your Wi-Fi may not list it. WarpDrop says so when it notices; paired devices don't care.
 
 ## Self-host
 

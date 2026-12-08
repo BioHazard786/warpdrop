@@ -1,7 +1,7 @@
 import { Events } from "@wailsio/runtime"
 import { create } from "zustand"
 import { toast } from "@/components/ui/toast"
-import { Dialogs, Engine, type Device, type FileInfo, type Settings, type Transfer } from "~/api"
+import { Dialogs, Engine, type Device, type FileInfo, type PairedDevice, type Settings, type Transfer } from "~/api"
 
 export type Tab = "nearby" | "link" | "receive" | "activity" | "settings"
 
@@ -11,6 +11,9 @@ interface App {
   visible: boolean
   server: string // "" = connected to the server's device list
   devices: Device[]
+  /** This device looks like it is on a VPN or proxy. */
+  vpn: boolean
+  pairs: PairedDevice[]
   transfers: Transfer[]
   /** Finished transfers cleared from the Nearby, Link and Receive pages: still in Activity until removed there. */
   hidden: string[]
@@ -27,6 +30,8 @@ export const useApp = create<App>(() => ({
   visible: true,
   server: "",
   devices: [],
+  vpn: false,
+  pairs: [],
   transfers: [],
   hidden: [],
   settings: { device: "", dir: "", server: "" },
@@ -46,6 +51,8 @@ export function init() {
   Events.On("devices", (e) => set({ devices: (e.data as Device[]) ?? [] }))
   Events.On("server", (e) => set({ server: e.data as string }))
   Events.On("visible", (e) => set({ visible: e.data as boolean }))
+  Events.On("vpn", (e) => set({ vpn: e.data as boolean }))
+  Events.On("pairs", (e) => set({ pairs: (e.data as PairedDevice[]) ?? [] }))
   Events.On("transfer", (e) => {
     const t = e.data as Transfer
     // incoming files take focus, as they did when the receive page replaced the whole window
@@ -74,6 +81,8 @@ export function init() {
         visible: st.visible,
         server: st.server,
         devices: st.devices ?? [],
+        vpn: st.vpn,
+        pairs: st.pairs ?? [],
         // events that arrived while this call was in flight are newer
         transfers: [...s.transfers, ...[...(st.transfers ?? [])].reverse().filter((t) => !s.transfers.some((x) => x.id === t.id))],
       })),
@@ -136,6 +145,10 @@ export const actions = {
     return Engine.ReceiveCode(code.trim()).catch(fail)
   },
   respond: (id: string, accept: boolean) => Engine.Respond(id, accept).catch(fail),
+  pairWith: (d: Device) => Engine.PairWith(d.id).catch(fail),
+  pairWithCode: () => Engine.PairWithCode().catch(fail),
+  forgetPair: (tag: string) => Engine.ForgetPair(tag).catch(fail),
+  setPairAuto: (tag: string, auto: boolean) => Engine.SetPairAuto(tag, auto).catch(fail),
   cancel: (id: string) => Engine.Cancel(id).catch(fail),
   dismiss: (id: string) => Engine.Dismiss(id).catch(fail),
   /** Leave a finished receive: hide every finished one, or the next older result would take its place. */

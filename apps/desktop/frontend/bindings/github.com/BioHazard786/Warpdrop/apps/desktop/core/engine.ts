@@ -31,6 +31,35 @@ export function Dismiss(id: string): $CancellablePromise<void> {
 }
 
 /**
+ * ForgetPair removes a pairing: that device then only sees this one on the same network, and asks for a code.
+ */
+export function ForgetPair(tag: string): $CancellablePromise<void> {
+    return $Call.ByID(894637508, tag);
+}
+
+/**
+ * PairWith asks a device from the nearby list to pair; the pairing is a transfer of kind "pair" (its SAS is the code
+ * both screens show). Returns its id.
+ */
+export function PairWith(deviceID: string): $CancellablePromise<string> {
+    return $Call.ByID(1712855329, deviceID);
+}
+
+/**
+ * PairWithCode pairs with a device anywhere: the transfer's Code and Link are what to enter (or scan) there.
+ */
+export function PairWithCode(): $CancellablePromise<string> {
+    return $Call.ByID(2256959880);
+}
+
+/**
+ * Pairs lists the paired devices, newest first.
+ */
+export function Pairs(): $CancellablePromise<$models.PairedDevice[] | null> {
+    return $Call.ByID(3990004842);
+}
+
+/**
  * ReceiveCode receives from a share code or link and returns the transfer id.
  */
 export function ReceiveCode(code: string): $CancellablePromise<string> {
@@ -63,6 +92,13 @@ export function SendToDevice(deviceID: string, paths: string[] | null): $Cancell
  */
 export function SendWithCode(paths: string[] | null): $CancellablePromise<string> {
     return $Call.ByID(3981420898, paths);
+}
+
+/**
+ * SetPairAuto chooses whether that paired device's files are accepted without asking.
+ */
+export function SetPairAuto(tag: string, auto: boolean): $CancellablePromise<void> {
+    return $Call.ByID(3282866148, tag, auto);
 }
 
 /**

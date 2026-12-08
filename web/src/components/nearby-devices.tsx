@@ -27,7 +27,9 @@ import {
   IconDeviceDesktop,
   IconEye,
   IconEyeOff,
+  IconLink,
   IconPencil,
+  IconShieldLock,
   IconTerminal2,
   IconWifiOff,
   IconX,
@@ -59,6 +61,8 @@ export interface TileStatus {
   progress?: number
 }
 
+type Device = { id: string; name: string; pair?: string }
+
 /** Devices on the same network, presentational: the web app and the desktop app each feed it from their own state. */
 export function NearbyDevices({
   devices,
@@ -69,8 +73,11 @@ export function NearbyDevices({
   setVisible,
   status,
   onPick,
+  vpn,
+  onPair,
 }: {
-  devices: { id: string; name: string }[]
+  /** pair: set on the devices this one is paired with (they are listed wherever they are). */
+  devices: Device[]
   visible: boolean
   connected: boolean
   /** This device's own name, shown as "You appear as". */
@@ -82,33 +89,70 @@ export function NearbyDevices({
   /** The transfer to that device, if any. A live one turns the tile into a cancel button. */
   status?: (device: { id: string; name: string }) => TileStatus | undefined
   /** Tapped: send to it, or cancel it when its status is live. */
-  onPick: (device: { id: string; name: string }) => void
+  onPick: (device: Device) => void
+  /** This device looks like it is on a VPN or proxy: say what that means for finding devices. */
+  vpn?: boolean
+  /** Shows a Pair button: the next tap on a device pairs with it instead of sending. */
+  onPair?: (device: Device) => void
 }) {
+  const [pairing, setPairing] = useState(false)
+  const pickable = devices.filter((d) => !d.pair)
   return (
     <Section
       title="Nearby devices"
       aside={
-        setVisible && (
-          <Toggle
-            size="sm"
-            pressed={visible}
-            onPressedChange={setVisible}
-            aria-label="Let other devices on this network see this one"
-          >
-            {visible ? (
-              <IconEye data-icon="inline-start" />
-            ) : (
-              <IconEyeOff data-icon="inline-start" />
-            )}
-            {visible ? "Visible" : "Hidden"}
-          </Toggle>
-        )
+        <>
+          {onPair && (
+            <Toggle
+              size="sm"
+              pressed={pairing}
+              onPressedChange={setPairing}
+              aria-label="Pair with a device: it then sees this one on any network"
+            >
+              <IconLink data-icon="inline-start" />
+              Pair
+            </Toggle>
+          )}
+          {setVisible && (
+            <Toggle
+              size="sm"
+              pressed={visible}
+              onPressedChange={setVisible}
+              aria-label="Let other devices on this network see this one"
+            >
+              {visible ? (
+                <IconEye data-icon="inline-start" />
+              ) : (
+                <IconEyeOff data-icon="inline-start" />
+              )}
+              {visible ? "Visible" : "Hidden"}
+            </Toggle>
+          )}
+        </>
       }
     >
       {self && (
         <p className="text-sm text-muted-foreground">
           You appear as <SelfName name={self} onRename={onRename} />
-          {visible ? " to everyone on this network." : ", but only you can see the others."}
+          {visible
+            ? " to everyone on this network."
+            : ". Only your paired devices can see this one."}
+        </p>
+      )}
+      {vpn && (
+        <p role="note" className="flex gap-2 text-sm text-muted-foreground">
+          <IconShieldLock className="mt-0.5 size-4 shrink-0" />
+          <span>
+            You seem to be on a VPN or proxy. Devices on your Wi-Fi may not find this one, and
+            transfers can be slower. Paired devices still find each other anywhere.
+          </span>
+        </p>
+      )}
+      {pairing && (
+        <p role="status" className="text-sm text-foreground">
+          {pickable.length
+            ? "Tap a device to pair with it. Paired devices see each other on any network and send without a code."
+            : "Every device here is already paired. To pair one elsewhere, use a pairing code."}
         </p>
       )}
       {devices.length === 0 ? (
@@ -141,7 +185,17 @@ export function NearbyDevices({
           className="grid grid-cols-[repeat(auto-fill,minmax(6.5rem,1fr))] gap-2"
         >
           {devices.map((d) => (
-            <DeviceTile key={d.id} device={d} status={status?.(d)} onPick={() => onPick(d)} />
+            <DeviceTile
+              key={d.id}
+              device={d}
+              status={status?.(d)}
+              pairing={pairing}
+              onPick={() => {
+                if (!pairing) return onPick(d)
+                setPairing(false)
+                onPair?.(d)
+              }}
+            />
           ))}
         </ul>
       )}
@@ -152,23 +206,33 @@ export function NearbyDevices({
 function DeviceTile({
   device,
   status,
+  pairing,
   onPick,
 }: {
-  device: { id: string; name: string }
+  device: Device
   status?: TileStatus
+  /** Pair mode: a tap pairs; already paired devices sit it out. */
+  pairing?: boolean
   onPick: () => void
 }) {
   const Icon = iconFor(device.name)
   const { title, detail } = splitDevice(device.name)
-  const live = status?.tone === "live"
+  const live = status?.tone === "live" && !pairing
   return (
     <li className="animate-in fade-in zoom-in-95 duration-300">
       <button
         type="button"
         onClick={onPick}
+        disabled={pairing && !!device.pair}
         title={device.name}
-        aria-label={live ? `Cancel sending to ${device.name}` : `Send files to ${device.name}`}
-        className="group/tile flex w-full flex-col items-center gap-2 rounded-2xl px-1.5 pt-3 pb-2.5 text-center transition-colors outline-none hover:bg-muted/60 focus-visible:ring-3 focus-visible:ring-ring/50"
+        aria-label={
+          pairing
+            ? `Pair with ${device.name}`
+            : live
+              ? `Cancel sending to ${device.name}`
+              : `Send files to ${device.name}${device.pair ? " (paired)" : ""}`
+        }
+        className="group/tile flex disabled:opacity-40 w-full flex-col items-center gap-2 rounded-2xl px-1.5 pt-3 pb-2.5 text-center transition-colors outline-none hover:bg-muted/60 focus-visible:ring-3 focus-visible:ring-ring/50"
       >
         <span className="relative grid size-18 place-items-center">
           <Ring status={status} />
@@ -184,6 +248,14 @@ function DeviceTile({
           {live && (
             <span className="absolute -top-0.5 -right-0.5 grid size-6 place-items-center rounded-full border bg-background opacity-0 shadow-sm transition-opacity group-hover/tile:opacity-100 group-focus-visible/tile:opacity-100">
               <IconX className="size-3.5" />
+            </span>
+          )}
+          {device.pair && (
+            <span
+              title="Paired: no code needed"
+              className="absolute -bottom-0.5 -left-0.5 grid size-6 place-items-center rounded-full border bg-background text-foreground shadow-sm"
+            >
+              <IconLink className="size-3.5" />
             </span>
           )}
           {status?.tone === "done" && (
@@ -204,7 +276,9 @@ function DeviceTile({
               live && status?.progress === undefined && "shimmer",
             )}
           >
-            {status?.label ?? (detail || "Nearby")}
+            {pairing && !device.pair
+              ? "Pair"
+              : (status?.label ?? (device.pair ? "Paired" : detail || "Nearby"))}
           </span>
         </span>
       </button>

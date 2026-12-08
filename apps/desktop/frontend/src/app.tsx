@@ -30,7 +30,7 @@ import { Toaster } from "@/components/ui/toast"
 import { TooltipProvider } from "@/components/ui/tooltip"
 import { Ring } from "~/components/loading-ui/ring"
 import { Ripple } from "~/components/loading-ui/ripple"
-import { ActivityPage, LinkPage, NearbyPage, ReceivePane } from "~/pages"
+import { ActivityPage, LinkPage, NearbyPage, PairingDialog, ReceivePane } from "~/pages"
 import { SettingsPage } from "~/settings"
 import { actions, type Tab, useApp } from "~/store"
 
@@ -204,6 +204,7 @@ export function App() {
             </div>
           </SidebarInset>
         </SidebarProvider>
+        <PairingDialog />
       </TooltipProvider>
     </Toaster>
   )

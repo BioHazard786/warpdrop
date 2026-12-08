@@ -21,9 +21,25 @@ import (
 	"golang.org/x/term"
 )
 
-// joinNearby makes this terminal visible to other devices on the same network.
-func joinNearby(ctx context.Context, cfg config.Config, hidden bool) (*nearby.Lobby, error) {
-	return nearby.Join(ctx, cfg, deviceName(), hidden)
+// joinNearby makes this terminal visible to other devices on the same network, and to its paired devices anywhere.
+func joinNearby(ctx context.Context, cfg config.Config, hidden bool, lanID string) (*nearby.Lobby, error) {
+	return nearby.Join(ctx, cfg, nearby.JoinOptions{Device: deviceName(), Hidden: hidden, Pairs: loadPairs().Tags(), LanID: lanID})
+}
+
+// vpnHint explains, once, why devices on the same Wi-Fi may be missing.
+func vpnHint(lobby *nearby.Lobby) {
+	if lan.VPN() || (lobby != nil && lobby.VPN) {
+		ui.PrintWarning("A VPN is on: devices on your Wi-Fi may not see this one, or reach it directly. " +
+			"Paired devices still work (`warpdrop pair`); or allow local network access in your VPN.")
+	}
+}
+
+// pairLabel marks paired devices in a list.
+func pairLabel(d nearby.Device) string {
+	if d.Pair != "" {
+		return d.Name + " (paired)"
+	}
+	return d.Name
 }
 
 // fmtSAS shows the 6-digit code as "482 193" so it is easy to compare out loud.
@@ -40,6 +56,7 @@ type finder struct {
 	mu      sync.Mutex
 	lobby   *nearby.Lobby
 	peers   []lan.Peer
+	beacons []lan.Peer
 	changed chan struct{} // pokes whenever either list may have changed
 }
 
@@ -57,7 +74,22 @@ func (f *finder) devices() []nearby.Device {
 	if f.lobby != nil {
 		l = f.lobby.Devices()
 	}
-	return nearby.Merge(l, f.peers)
+	peers := append([]lan.Peer(nil), f.peers...)
+	for _, b := range f.beacons { // the fallback finds what mDNS could not (or adds the reach handle)
+		known := false
+		for i := range peers {
+			if peers[i].ID == b.ID {
+				known = true
+				if peers[i].Reach == "" {
+					peers[i].Reach = b.Reach
+				}
+			}
+		}
+		if !known {
+			peers = append(peers, b)
+		}
+	}
+	return nearby.Merge(l, peers)
 }
 
 // startFinder begins both kinds of discovery. A kind that cannot start is reported and skipped; it is an error
@@ -66,7 +98,7 @@ func startFinder(ctx context.Context, cfg config.Config, online bool, selfID str
 	f := &finder{changed: make(chan struct{}, 1)}
 	var lobbyErr error
 	if online {
-		if f.lobby, lobbyErr = joinNearby(ctx, cfg, true); lobbyErr != nil {
+		if f.lobby, lobbyErr = joinNearby(ctx, cfg, true, selfID); lobbyErr != nil {
 			ui.PrintWarningf("Server list unavailable: %v", lobbyErr)
 		} else {
 			go func() {
@@ -80,6 +112,15 @@ func startFinder(ctx context.Context, cfg config.Config, online bool, selfID str
 			}()
 		}
 	}
+	vpnHint(f.lobby)
+	go func() {
+		_ = lan.Beacon(ctx, func() lan.Announce { return lan.Announce{ID: selfID} }, nil, func(ps []lan.Peer) {
+			f.mu.Lock()
+			f.beacons = ps
+			f.mu.Unlock()
+			f.poke()
+		})
+	}()
 	lanUp := make(chan error, 1)
 	go func() {
 		lanUp <- lan.Browse(ctx, selfID, func(ps []lan.Peer) {
@@ -103,7 +144,7 @@ func startFinder(ctx context.Context, cfg config.Config, online bool, selfID str
 }
 
 // pickDevice chooses who to send to: the one named by --to, or one chosen from a numbered list.
-func pickDevice(ctx context.Context, f *finder, to string) (nearby.Device, error) {
+func pickDevice(ctx context.Context, f *finder, to, verb string) (nearby.Device, error) {
 	interactive := term.IsTerminal(int(os.Stdin.Fd()))
 	if to == "" && !interactive {
 		return nearby.Device{}, errors.New("not a terminal: pass --to <device name>")
@@ -130,9 +171,9 @@ func pickDevice(ctx context.Context, f *finder, to string) (nearby.Device, error
 		} else if len(devs) > 0 {
 			fmt.Println()
 			for i, d := range devs {
-				fmt.Printf("  %d) %s\n", i+1, d.Name)
+				fmt.Printf("  %d) %s\n", i+1, pairLabel(d))
 			}
-			fmt.Print("Send to which device? ")
+			fmt.Printf("%s which device? ", verb)
 			line, _ := bufio.NewReader(os.Stdin).ReadString('\n')
 			if n, err := strconv.Atoi(strings.TrimSpace(line)); err == nil && n >= 1 && n <= len(devs) {
 				return devs[n-1], nil
@@ -191,7 +232,7 @@ func receiveNearby(ctx context.Context, cfg config.Config, srv config.Server, ln
 				}
 				continue
 			}
-			if e.Kind != "invite" {
+			if e.Kind != "invite" && e.Kind != "pair" {
 				continue
 			}
 			stopLAN() // an invite is answered once, like a share code

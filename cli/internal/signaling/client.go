@@ -26,6 +26,9 @@ type Message struct {
 	// nearby lobby: the full device list, or the one device an event is about
 	Devices json.RawMessage `json:"devices"`
 	Peer    json.RawMessage `json:"peer"`
+	Reach   string          `json:"reach"` // nearby_joined: this device's handle, to announce on the local network
+	VPN     bool            `json:"vpn"`   // nearby_joined: the server thinks this address is a VPN or proxy
+	Kind    string          `json:"kind"`  // nearby_invite: "" (files) or "pair"
 }
 
 // Client delivers messages on In, which is closed when the connection ends.

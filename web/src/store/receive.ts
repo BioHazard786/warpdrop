@@ -1,5 +1,6 @@
 import { create } from "zustand"
 import { SpeedMeter } from "@/lib/format"
+import { findPair, usePairs } from "@/store/pairs"
 import type { FileEntry } from "@/transfer/protocol"
 import { ReceiverClient, type ReceiverEvent, type ReceiverStatus } from "@/transfer/receiver"
 
@@ -15,6 +16,10 @@ interface ReceiveState {
   from: string
   /** Nearby transfers only: the 6-digit code that must match the sender's screen. */
   sas: string
+  /** The sender is one of our paired devices (its pairing's tag): no code to check. */
+  pair: string
+  /** The sender asked to pair rather than send files. */
+  pairing: boolean
   total: number
   received: number
   filesDone: number
@@ -66,9 +71,15 @@ export const useReceive = create<ReceiveState>((set, get) => {
           prefix.push(acc)
           acc += f.size
         }
-        set({ files: e.files, from: e.from, sas: e.sas, total: acc })
+        set({ files: e.files, from: e.from, sas: e.sas, pair: e.pair, total: acc })
         break
       }
+      case "pair_request":
+        set({ pairing: true, from: e.from, sas: e.sas })
+        break
+      case "paired":
+        void usePairs.getState().add(e.secret, e.from)
+        break
       case "progress":
         latest = (prefix[e.idx] ?? 0) + e.bytes
         break
@@ -83,6 +94,8 @@ export const useReceive = create<ReceiveState>((set, get) => {
     files: [],
     from: "",
     sas: "",
+    pair: "",
+    pairing: false,
     total: 0,
     received: 0,
     filesDone: 0,
@@ -109,6 +122,10 @@ export const useReceive = create<ReceiveState>((set, get) => {
           if (client === c) onEvent(e) // ignore events from a client that was replaced or reset
         },
         ticket,
+        {
+          secret: (tag) => findPair(tag)?.secret ?? "",
+          auto: (tag) => findPair(tag)?.auto ?? false,
+        },
       )
       client = c
       void c.start()

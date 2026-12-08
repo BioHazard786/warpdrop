@@ -37,7 +37,7 @@ func TestMain(m *testing.M) {
 		port := ln.Addr().(*net.TCPAddr).Port
 		ln.Close()
 		srv := exec.Command(bin)
-		srv.Env = append(os.Environ(), fmt.Sprintf("PORT=%d", port))
+		srv.Env = append(os.Environ(), fmt.Sprintf("PORT=%d", port), "VPN_ASN_DB=off")
 		if srv.Start() != nil {
 			return m.Run()
 		}

@@ -32,6 +32,7 @@ type Peer struct {
 	ID    string
 	Name  string
 	Addrs []string
+	Reach string // the server's handle for it, if it announced one: invites it when a direct dial fails
 }
 
 // NewID makes the random id a process advertises under and uses to ignore its own announcement.
@@ -45,6 +46,15 @@ func NewID() string {
 type Listener struct {
 	net.Listener
 	srv *zeroconf.Server
+	txt []string
+}
+
+// SetReach adds the server's reach handle to the announcement, so a device that cannot connect here directly
+// (a VPN on either side) can still invite this one through the server.
+func (l *Listener) SetReach(r string) {
+	if reachOK.MatchString(r) {
+		l.srv.SetText(append(append([]string(nil), l.txt...), "r="+r))
+	}
 }
 
 // Listen opens a TCP port and announces it as "name". client is "cli", "android", ...
@@ -68,7 +78,7 @@ func Listen(id, name, client string) (*Listener, error) {
 		ln.Close()
 		return nil, fmt.Errorf("cannot announce on the network: %w", err)
 	}
-	return &Listener{Listener: ln, srv: srv}, nil
+	return &Listener{Listener: ln, srv: srv, txt: txt}, nil
 }
 
 // virtual matches interfaces of containers, VMs and VPNs. Their addresses are useless to other devices on the Wi-Fi
@@ -164,6 +174,9 @@ func peerOf(e *zeroconf.ServiceEntry) (Peer, bool) {
 	}
 	if p.Name == "" {
 		p.Name = "device"
+	}
+	if reachOK.MatchString(kv["r"]) {
+		p.Reach = kv["r"]
 	}
 	for _, ip := range e.AddrIPv4 {
 		p.Addrs = append(p.Addrs, net.JoinHostPort(ip.String(), fmt.Sprint(e.Port)))

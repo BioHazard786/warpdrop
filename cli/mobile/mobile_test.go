@@ -35,7 +35,7 @@ func TestMain(m *testing.M) {
 		port := ln.Addr().(*net.TCPAddr).Port
 		ln.Close()
 		srv := exec.Command(bin)
-		srv.Env = append(os.Environ(), fmt.Sprintf("PORT=%d", port))
+		srv.Env = append(os.Environ(), fmt.Sprintf("PORT=%d", port), "VPN_ASN_DB=off", "RATE_LIMIT_SCALE=100")
 		if srv.Start() != nil {
 			return m.Run()
 		}
@@ -108,8 +108,10 @@ type recvEvents struct {
 	end        chan string
 }
 
-func (r *recvEvents) OnStatus(string, string)   {}
-func (r *recvEvents) OnOffer(offer *Offer) bool { r.offer <- offer.Count(); return r.accept }
+func (r *recvEvents) OnStatus(string, string)    {}
+func (r *recvEvents) OnOffer(offer *Offer) bool  { r.offer <- offer.Count(); return r.accept }
+func (r *recvEvents) OnPair(string, string) bool { return false }
+func (r *recvEvents) OnPaired(string, string)    {}
 func (r *recvEvents) OnProgress(int32, int64) {
 	if r.onProgress != nil {
 		r.onProgress()
@@ -242,7 +244,7 @@ func (n *nearbyEvents) OnDevices() {
 	default:
 	}
 }
-func (n *nearbyEvents) OnInvite(id, name, room, ticket string) {
+func (n *nearbyEvents) OnInvite(id, name, _, _, room, ticket string) {
 	n.invite <- [4]string{id, name, room, ticket}
 }
 func (n *nearbyEvents) OnServer(string)  {}
@@ -268,7 +270,9 @@ type offerEvents struct {
 	sas chan string
 }
 
-func (o *offerEvents) OnOffer(offer *Offer) bool { o.sas <- offer.SAS(); return o.accept }
+func (o *offerEvents) OnOffer(offer *Offer) bool  { o.sas <- offer.SAS(); return o.accept }
+func (o *offerEvents) OnPair(string, string) bool { return false }
+func (o *offerEvents) OnPaired(string, string)    {}
 
 // The API the Android and desktop apps use: list devices, invite one, send, receive, and both screens show one code.
 func TestNearbyRoundTripShowsTheSameCodeOnBothSides(t *testing.T) {
@@ -353,7 +357,7 @@ func TestNearbyDirectWithoutServer(t *testing.T) {
 	snd.UseExternalDiscovery()
 	snd.Start(list)
 	t.Cleanup(snd.Stop)
-	snd.AddLANPeer("abc", "Phone", "127.0.0.1", port)
+	snd.AddLANPeer("abc", "Phone", "127.0.0.1", port, "")
 	if snd.DeviceCount() != 1 || snd.DeviceName(0) != "Phone" || !snd.DeviceDirect(0) || snd.DeviceID(0) != "lan:abc" {
 		t.Fatalf("want one direct phone, got %d", snd.DeviceCount())
 	}
@@ -407,7 +411,7 @@ func TestPathsInFolderOut(t *testing.T) {
 	snd.UseExternalDiscovery()
 	snd.Start(newNearbyEvents())
 	t.Cleanup(snd.Stop)
-	snd.AddLANPeer("abc", "Phone", "127.0.0.1", port)
+	snd.AddLANPeer("abc", "Phone", "127.0.0.1", port, "")
 
 	data := bytes.Repeat([]byte("path!"), 50_000)
 	src := filepath.Join(dir, "p.txt")
@@ -465,7 +469,7 @@ func TestCancelLANReceive(t *testing.T) {
 	snd.UseExternalDiscovery()
 	snd.Start(newNearbyEvents())
 	t.Cleanup(snd.Stop)
-	snd.AddLANPeer("abc", "Phone", "127.0.0.1", port)
+	snd.AddLANPeer("abc", "Phone", "127.0.0.1", port, "")
 
 	data := bytes.Repeat([]byte("x"), 64<<20) // big enough to still be running when we cancel
 	send := NewSendJob(dead, "Laptop", false)

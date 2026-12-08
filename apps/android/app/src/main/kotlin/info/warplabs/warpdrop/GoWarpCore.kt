@@ -14,6 +14,7 @@ import info.warplabs.warpdrop.core.*
 import info.warplabs.warpdrop.ui.SpeedMeter
 import info.warplabs.warpdrop.core.mobile.Mobile
 import info.warplabs.warpdrop.core.mobile.Offer
+import info.warplabs.warpdrop.core.mobile.PairListener
 import info.warplabs.warpdrop.core.mobile.ReceiveListener
 import info.warplabs.warpdrop.core.mobile.SendListener
 import info.warplabs.warpdrop.core.mobile.Sink
@@ -49,6 +50,39 @@ class GoWarpCore(private val context: Context) : WarpCore {
 
     override fun startNearby(settings: Settings, deviceName: String, visible: Boolean, onIncoming: (ReceiveSession) -> Unit): NearbySession =
         GoNearbySession(context, scope, settings, deviceName, visible, onIncoming)
+
+    override fun startPairCode(settings: Settings, deviceName: String): PairSession =
+        GoPairSession("").also { Mobile.newPairJob(settings.server, deviceName).also(it::bind).startCode(it) }
+
+    override fun setPairs(pairs: List<PairedDevice>, onPaired: (secret: String, name: String) -> Unit) {
+        Pairs.onPaired = onPaired
+        Pairs.list = pairs.map { it to Mobile.pairTag(it.secret) }
+        runCatching { Mobile.setPairs(pairsJson(pairs)) } // the stored list was validated when it was parsed
+    }
+}
+
+/** This device's pairings as every job sees them (Go keeps its own copy, from SetPairs). */
+internal object Pairs {
+    @Volatile var list: List<Pair<PairedDevice, String>> = emptyList() // with each one's tag
+    @Volatile var onPaired: (secret: String, name: String) -> Unit = { _, _ -> }
+    fun byTag(tag: String) = if (tag.isEmpty()) null else list.firstOrNull { it.second == tag }?.first
+}
+
+/** One pairing, started from the list ([device]) or with a code. */
+internal class GoPairSession(override val device: String) : PairSession, PairListener {
+    private val _state = MutableStateFlow(PairState())
+    override val state: StateFlow<PairState> = _state
+    private var job: info.warplabs.warpdrop.core.mobile.PairJob? = null
+
+    fun bind(j: info.warplabs.warpdrop.core.mobile.PairJob) { job = j }
+    override fun cancel() { job?.cancel() }
+
+    override fun onCode(code: String, link: String) = _state.update { it.copy(code = code, link = link) }
+    override fun onSAS(sas: String) = _state.update { it.copy(sas = sas) }
+    override fun onEnd(secret: String, peer: String, err: String) {
+        if (secret.isNotEmpty()) Pairs.onPaired(secret, peer)
+        _state.update { it.copy(peer = peer, ended = true, error = err.ifBlank { if (secret.isEmpty()) "Cancelled" else null }) }
+    }
 }
 
 internal class GoSendSession(
@@ -150,8 +184,13 @@ internal class GoReceiveSession(
         val files = (0 until offer.count()).map { OfferedFile(offer.name(it), offer.size(it), offer.mime(it)) }
         val before = _state.value.offer
         if (before != null) return before.map { it.name to it.size } == files.map { it.name to it.size } // resume: same list as already accepted
+        val paired = Pairs.byTag(offer.pair())
+        if (paired?.auto == true) { // one of our devices, trusted to send without asking
+            _state.update { it.copy(offer = files, sender = offer.sender(), fromPaired = true) }
+            return true
+        }
         answer = CompletableDeferred()
-        _state.update { it.copy(offer = files, sender = offer.sender(), sas = offer.sas(), awaitingAnswer = true) }
+        _state.update { it.copy(offer = files, sender = offer.sender(), sas = offer.sas(), fromPaired = paired != null, awaitingAnswer = true) }
         val ok = runBlocking { answer.await() }
         _state.update { it.copy(awaitingAnswer = false) }
         return ok
@@ -165,6 +204,19 @@ internal class GoReceiveSession(
     }
 
     override fun onFileDone(idx: Int) = _state.update { it.copy(done = it.done + idx) }
+
+    override fun onPair(from: String, sas: String): Boolean {
+        answer = CompletableDeferred()
+        _state.update { it.copy(pairing = true, sender = from, sas = sas, awaitingAnswer = true) }
+        val ok = runBlocking { answer.await() }
+        _state.update { it.copy(awaitingAnswer = false) }
+        return ok
+    }
+
+    override fun onPaired(secret: String, from: String) {
+        Pairs.onPaired(secret, from)
+        _state.update { it.copy(paired = true) }
+    }
 
     override fun onEnd(err: String) = _state.update { it.copy(ended = true, error = err.ifBlank { null }) }
 

@@ -27,6 +27,11 @@ type Config struct {
 	AndroidCertSHA256 []string
 	LogLevel          string // debug|info|warn|error (default info)
 	LogFormat         string // json|text (default json)
+	// NearbyNetURLs are this server reached over IPv4 only and over IPv6 only (e.g. https://v4.example.com), so a
+	// dual-stack device can prove both of its networks and share a nearby list with single-stack ones. Empty = off.
+	NearbyNetURLs []string
+	// VPNSource is the iptoasn.com table (URL or file) used to tell clients they look like they are on a VPN; "" = off.
+	VPNSource string
 }
 
 func Load() Config {
@@ -45,6 +50,8 @@ func Load() Config {
 		AndroidCertSHA256: list(os.Getenv("ANDROID_CERT_SHA256")),
 		LogLevel:          get("LOG_LEVEL", "info"),
 		LogFormat:         get("LOG_FORMAT", "json"),
+		NearbyNetURLs:     list(os.Getenv("NEARBY_V4_URL") + "," + os.Getenv("NEARBY_V6_URL")),
+		VPNSource:         vpnSource(get("VPN_ASN_DB", "https://iptoasn.com/data/ip2asn-combined.tsv.gz")),
 	}
 }
 
@@ -98,4 +105,11 @@ func scale(s string) float64 {
 		return f
 	}
 	return 1
+}
+
+func vpnSource(s string) string {
+	if strings.EqualFold(s, "off") {
+		return ""
+	}
+	return s
 }

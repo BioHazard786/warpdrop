@@ -9,6 +9,7 @@ export {
 export type {
     Device,
     File,
+    PairedDevice,
     Settings,
     State,
     Transfer

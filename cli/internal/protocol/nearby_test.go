@@ -65,10 +65,10 @@ func TestNearbyMITMGetsDifferentCodes(t *testing.T) {
 		OnSAS: func(s string) { sasS <- s }})
 	go RunReceiver(ctx, r2, ReceiverOptions{RoomID: "lobby", Device: "r", Sink: newSink(), State: state,
 		OnOffer: func([]NamedFile) bool { return true }})
-	go handshake(ctx, RoleReceiver, m1, "lobby", "", "mallory")
+	go handshake(ctx, RoleReceiver, m1, "lobby", "", "mallory", hsOpts{})
 	go func() {
-		_, sas, _ := handshake(ctx, RoleSender, m2, "lobby", "", "mallory")
-		sasR <- sas
+		hs, _ := handshake(ctx, RoleSender, m2, "lobby", "", "mallory", hsOpts{})
+		sasR <- hs.sas
 	}()
 	var a, b string
 	for a == "" || b == "" {

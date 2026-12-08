@@ -61,6 +61,8 @@ All optional. Set them in `.env` (compose passes them to the container).
 | `TRUSTED_PROXIES` | `127.0.0.1,172.16.0.0/12` | Peers whose `X-Forwarded-For` is trusted, so rate limits see the real client IP. The default covers a host proxy reaching the container through Docker's bridge. **Set this to your proxy's address if it isn't on this host.** |
 | `RATE_LIMIT_SCALE` | `1` | Multiplies the per-IP limits (below). Raise it when many people share one address. |
 | `ANDROID_CERT_SHA256`, `ANDROID_PACKAGE` | empty, `com.biohazard786.warpdrop` | Only if you publish your own build of the Android app: its signing-certificate SHA-256 fingerprint(s), comma separated. The server then serves `/.well-known/assetlinks.json` so your share links open the app instead of the browser. |
+| `NEARBY_V4_URL`, `NEARBY_V6_URL` | empty | IPv4-only and IPv6-only addresses of this server (for example `https://v4.drop.example.com`), so dual-stack devices are listed on both of their networks. See "Nearby on dual-stack networks" below. |
+| `VPN_ASN_DB` | the iptoasn.com dataset | Where the server loads the IP-to-network table it uses to tell users "you seem to be on a VPN": a URL or a file path (`ip2asn-combined.tsv(.gz)`), reloaded daily, kept in memory (about 3 MB). `off` disables the hint. Clients' addresses are looked up locally, never sent anywhere. |
 | `LOG_LEVEL` | `info` | `debug`, `info`, `warn` or `error`. |
 | `LOG_FORMAT` | `json` | `json` for production, `text` for plain key=value lines, `color` for tinted local output (no colors when not a terminal). |
 | `STUN_URLS` | Google STUN | STUN servers, comma separated. |
@@ -92,6 +94,21 @@ Your host proxy must keep the incoming `X-Forwarded-For` and append to it: nginx
 ```
 
 Only let Cloudflare (or your proxy) reach the origin, or anyone could forge `X-Forwarded-For`. Check with `docker compose logs`: the `ip` in `nearby joined` should now be your real public address, the same for two devices on one Wi-Fi.
+
+### Nearby on dual-stack networks
+
+A home network usually has one public IPv4 address and an IPv6 /64, and the server lists devices by the address they connect from. A browser that prefers IPv6 and a CLI that uses IPv4 (or one device on a VPN that only tunnels one of them) then land in different lists. Give the server one hostname per address family and every client proves both of its addresses when it joins:
+
+1. DNS: `v4.drop.example.com` with only an **A** record, `v6.drop.example.com` with only an **AAAA** record, both pointing straight at this server. Behind Cloudflare they must be **DNS only (grey cloud)**: through the proxy, Cloudflare would answer on both families and hide the client's address.
+2. Proxy both names to the app like the main one. Only `/api/net` is used:
+   ```
+   v4.drop.example.com, v6.drop.example.com {
+   	reverse_proxy /api/net 127.0.0.1:8080
+   }
+   ```
+3. In `.env`: `NEARBY_V4_URL=https://v4.drop.example.com` and `NEARBY_V6_URL=https://v6.drop.example.com`, then `docker compose up -d`.
+
+Check it: `curl -4 https://v4.drop.example.com/api/net` and `curl -6 https://v6.drop.example.com/api/net` each return a `token`, and `/api/config` lists both in `netUrls`. A server without IPv6 can leave `NEARBY_V6_URL` empty. Nothing else changes: without these the list works as before, by the one address each client connects from.
 
 ## 4. TURN (optional)
 
@@ -131,4 +148,6 @@ v2 is not compatible with v1: update the server and the CLI together.
 - **Browser console shows `Content Security Policy` errors**: something in front is rewriting responses or stripping headers. The app sets its own CSP; don't override it.
 - **Downloads of large files fail in Safari**: Safari buffers in memory; use Chrome, Firefox, Edge or the CLI.
 - **`connection refused` from your proxy on a different host**: the ports bind to `127.0.0.1` only. If the proxy lives elsewhere, change the `ports:` mapping and firewall it so only the proxy can reach it, and set `TRUSTED_PROXIES` to the proxy's address.
+- **Two devices on one Wi-Fi don't see each other**: compare the `ip` of their `nearby joined` log lines. One IPv4 and one IPv6 address: set up "Nearby on dual-stack networks". Different addresses of the same family: a VPN on one of them. Paired devices see each other regardless, and native apps on one network still find each other directly.
+- **Everyone gets the VPN hint**: `TRUSTED_PROXIES` doesn't match your proxy (behind Cloudflare, add its ranges), so every client looks like the proxy's address.
 - **Logs**: structured JSON on stdout (`docker compose logs warpdrop`). Room codes and secrets are never logged.

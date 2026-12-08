@@ -47,16 +47,32 @@ func failed(reason Reason, byPeer bool) Result {
 
 const clientName = "cli/2"
 
-// handshake runs the hello/auth exchange. On success it returns the peer's device name (its own label, not
-// covered by the MAC), the nearby code ("" unless secret is empty) and a nil Result; otherwise the Result to end with.
+// hsOpts are the optional parts of a handshake.
+type hsOpts struct {
+	pair       string                  // sender: the pairing's tag (secret is then the pairing's secret)
+	mode       string                  // sender: "pair" to pair instead of sending files
+	pairSecret func(tag string) string // receiver without words: finds a pairing's secret by its tag ("" = unknown)
+}
+
+// hsOut is what a handshake learned.
+type hsOut struct {
+	peer string // the peer's device name (its own label, not covered by the MAC)
+	sas  string // the nearby code, "" unless the session is authenticated by comparing it
+	pair string // the pairing tag that authenticated the session, "" otherwise
+	mode string // receiver: the sender's hello mode
+}
+
+// handshake runs the hello/auth exchange. On success the Result is nil; otherwise it is the Result to end with.
 //
 // An empty secret means nearby mode: there are no shared words, so the sender commits to its key first and the
 // users compare the returned SAS instead. The receiver must not reveal its key before it has seen the commit.
-func handshake(ctx context.Context, role Role, t Transport, roomID, secret, device string) (peer, sas string, res *Result) {
+// A paired sender instead names its pairing in its hello and uses the pairing's secret: a receiver that knows
+// that pairing answers as in the words mode, and there is no code to compare.
+func handshake(ctx context.Context, role Role, t Transport, roomID, secret, device string, o hsOpts) (out hsOut, res *Result) {
 	ctx, cancel := context.WithTimeout(ctx, HandshakeTimeout)
 	defer cancel()
 	nearby := secret == ""
-	fail := func(r Result) (string, string, *Result) { return "", "", &r }
+	fail := func(r Result) (hsOut, *Result) { return hsOut{}, &r }
 	next := func() (any, *Result) {
 		w, err := t.Recv(ctx)
 		if err != nil {
@@ -81,7 +97,7 @@ func handshake(ctx context.Context, role Role, t Transport, roomID, secret, devi
 		}
 		return f, nil
 	}
-	protoErr := func() (string, string, *Result) { return fail(failed(ReasonProtocolError, false)) }
+	protoErr := func() (hsOut, *Result) { return fail(failed(ReasonProtocolError, false)) }
 	eph, err := NewEphemeral()
 	if err != nil {
 		return fail(Result{Status: StatusFailed, Reason: ReasonProtocolError, Err: err})
@@ -93,7 +109,7 @@ func handshake(ctx context.Context, role Role, t Transport, roomID, secret, devi
 	switch {
 	case nearby && role == RoleSender:
 		h := NewHello(clientName, device, "")
-		h.Commit = Commit(eph.Public())
+		h.Commit, h.Mode = Commit(eph.Public()), o.mode
 		_ = t.SendText(Encode(h))
 		f, r := next()
 		if r != nil {
@@ -111,8 +127,24 @@ func handshake(ctx context.Context, role Role, t Transport, roomID, secret, devi
 			return fail(*r)
 		}
 		var ok bool
-		if hello, ok = f.(Hello); !ok || hello.V != Version || hello.Commit == "" {
+		if hello, ok = f.(Hello); !ok || hello.V != Version {
 			return protoErr()
+		}
+		if hello.Commit == "" { // a paired sender: authenticated by the pairing's secret, if we still have it
+			if hello.Pair == "" {
+				return protoErr()
+			}
+			if o.pairSecret != nil {
+				secret = o.pairSecret(hello.Pair)
+			}
+			if secret == "" { // unpaired on this side: the sender's key would not match ours either
+				_ = t.SendText(Encode(NewCancel(ReasonAuthFailed)))
+				return fail(failed(ReasonAuthFailed, false))
+			}
+			nearby, out.pair = false, hello.Pair
+			_ = t.SendText(Encode(NewHello(clientName, device, pubHex)))
+			peerPub, _ = hexDecode(hello.Pub)
+			break
 		}
 		_ = t.SendText(Encode(NewHello(clientName, device, pubHex))) // only now: the sender is already bound to its key
 		f, r = next()
@@ -127,7 +159,10 @@ func handshake(ctx context.Context, role Role, t Transport, roomID, secret, devi
 			return protoErr()
 		}
 	default:
-		_ = t.SendText(Encode(NewHello(clientName, device, pubHex)))
+		h := NewHello(clientName, device, pubHex)
+		h.Pair, h.Mode = o.pair, o.mode
+		out.pair = o.pair
+		_ = t.SendText(Encode(h))
 		f, r := next()
 		if r != nil {
 			return fail(*r)
@@ -177,9 +212,10 @@ func handshake(ctx context.Context, role Role, t Transport, roomID, secret, devi
 		return fail(Result{Status: StatusFailed, Reason: ReasonProtocolError, Err: err})
 	}
 	if nearby {
-		sas = SAS(keys.Auth, tr)
+		out.sas = SAS(keys.Auth, tr)
 	}
-	return hello.Device, sas, nil
+	out.peer, out.mode = hello.Device, hello.Mode
+	return out, nil
 }
 
 // failHandshake tells the peer why (protocol errors only) and closes, so it never waits out the timeout.
@@ -207,6 +243,8 @@ type SenderOptions struct {
 	OnFileDone             func(idx int)
 	OnOffered              func()           // handshake passed and the file list is out: the receiver decides now
 	OnSAS                  func(sas string) // nearby mode only (empty Secret): the code to show next to the receiver's
+	// Pair is the pairing's tag when sending to a paired device; Secret is then the pairing's secret.
+	Pair string
 }
 
 type sender struct {
@@ -222,12 +260,12 @@ type sender struct {
 
 // RunSender serves one receiver. Cancelling ctx tells the receiver "user" and ends the session.
 func RunSender(ctx context.Context, t Transport, o SenderOptions) Result {
-	_, sas, res := handshake(ctx, RoleSender, t, o.RoomID, o.Secret, o.Device)
+	hs, res := handshake(ctx, RoleSender, t, o.RoomID, o.Secret, o.Device, hsOpts{pair: o.Pair})
 	if res != nil {
 		return failHandshake(t, *res)
 	}
 	if o.OnSAS != nil {
-		o.OnSAS(sas)
+		o.OnSAS(hs.sas)
 	}
 	entries := make([]FileEntry, len(o.Files))
 	for i, f := range o.Files {
@@ -448,7 +486,9 @@ type ReceiveState struct {
 	// Sender is the device name the sender gave in its hello: a label for the UI, not an identity.
 	Sender string
 	// SAS is the 6-digit nearby code to show beside the offer ("" when the transfer uses a share code).
-	SAS      string
+	SAS string
+	// Pair is the tag of the pairing that authenticated the sender ("" when it is not a paired device).
+	Pair     string
 	Manifest string
 	Files    []NamedFile
 	Accepted bool
@@ -484,19 +524,30 @@ type ReceiverOptions struct {
 	OnOffer    func(files []NamedFile) bool
 	OnProgress func(idx int, bytes int64)
 	OnFileDone func(idx int)
+	// PairSecret finds a pairing's secret by its tag, so paired devices are let in without a code. nil = none.
+	PairSecret func(tag string) string
+	// OnPair asks the user whether to pair with the sender (sas is the code to compare, "" with share-code words).
+	// The session then ends with Paired set. nil turns pairing requests down.
+	OnPair func(from, sas string) bool
+	// Paired receives the new pairing's secret and the sender's name once the user accepted.
+	Paired func(secret, from string)
 }
 
 func busy(s RS) bool { return s == RStreaming || s == RAwaitStart || s == RVerifying }
 
 // RunReceiver receives one transfer. Cancelling ctx tells the sender "user" and ends the session.
 func RunReceiver(ctx context.Context, t Transport, o ReceiverOptions) Result {
-	peer, sas, res := handshake(ctx, RoleReceiver, t, o.RoomID, o.Secret, o.Device)
+	hs, res := handshake(ctx, RoleReceiver, t, o.RoomID, o.Secret, o.Device, hsOpts{pairSecret: o.PairSecret})
 	if res != nil {
 		return failHandshake(t, *res)
 	}
+	if hs.mode == "pair" {
+		return receivePairing(ctx, t, o, senderName(hs.peer), hs.sas)
+	}
 	if o.State != nil {
-		o.State.Sender = senderName(peer)
-		o.State.SAS = sas
+		o.State.Sender = senderName(hs.peer)
+		o.State.SAS = hs.sas
+		o.State.Pair = hs.pair
 	}
 	r := &receiver{t: t, o: o, ss: o.State}
 	st := RState{}

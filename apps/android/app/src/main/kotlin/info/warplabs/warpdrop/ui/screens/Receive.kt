@@ -149,19 +149,26 @@ private fun RequestCard(state: ReceiveState, session: ReceiveSession, platform: 
     val offer = state.offer
     val sender = state.sender.ifBlank { "Sender" }
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-        if (offer == null) IconBadge(R.drawable.ic_download, c.secondaryContainer, c.onSecondaryContainer, 48.dp)
+        if (state.pairing) IconBadge(R.drawable.ic_link, c.tertiaryContainer, c.onTertiaryContainer, 48.dp)
+        else if (offer == null) IconBadge(R.drawable.ic_download, c.secondaryContainer, c.onSecondaryContainer, 48.dp)
         else DeviceAvatar(sender, 48.dp)
         Column(Modifier.weight(1f)) {
             Text(
-                if (offer == null) "Connecting to the sender" else sender,
+                if (offer == null && !state.pairing) "Connecting to the sender" else sender,
                 style = MaterialTheme.typography.titleMediumEmphasized, maxLines = 1, overflow = TextOverflow.Ellipsis,
             )
             Text(
                 when {
                     state.error != null -> state.error!!
+                    state.pairing && state.paired -> "Paired: you'll see each other on any network, and sends need no code"
+                    state.pairing && state.awaitingAnswer -> "Wants to pair with this device"
+                    state.pairing -> "Not paired"
                     state.succeeded -> "Saved to Downloads"
                     offer == null -> receiveStatusText(state)
-                    state.awaitingAnswer -> "Wants to share ${filesLabel(offer.size)} (${formatBytes(state.total)})"
+                    state.awaitingAnswer -> dotted(
+                        "Wants to share ${filesLabel(offer.size)} (${formatBytes(state.total)})",
+                        if (state.fromPaired) "Paired device" else "",
+                    )
                     state.ended -> "Transfer stopped"
                     state.status == ReceiveStatus.Reconnecting -> receiveStatusText(state)
                     else -> dotted("Receiving", transportLabel(state.transport))
@@ -172,8 +179,12 @@ private fun RequestCard(state: ReceiveState, session: ReceiveSession, platform: 
         }
     }
     if (state.awaitingAnswer && state.sas.isNotBlank()) Column(Modifier.padding(top = 16.dp)) { SasCode(state.sas, sender) }
+    if (state.pairing && state.awaitingAnswer) Text(
+        "Paired devices see each other on any network, even behind a VPN, and send without a code. Pair only your own devices or ones you trust.",
+        style = MaterialTheme.typography.bodySmall, color = c.onSurfaceVariant, modifier = Modifier.padding(top = 12.dp),
+    )
     when {
-        state.ended || state.awaitingAnswer -> {}
+        state.ended || state.awaitingAnswer || state.pairing -> {}
         offer == null -> LinearWavyProgressIndicator(Modifier.fillMaxWidth().padding(top = 20.dp))
         else -> ReceivingStats(state)
     }
@@ -181,7 +192,7 @@ private fun RequestCard(state: ReceiveState, session: ReceiveSession, platform: 
         when {
             state.awaitingAnswer -> {
                 OutlinedButton(onClick = session::decline, shapes = ButtonDefaults.shapes()) { Text("Decline") }
-                Button(onClick = session::accept, shapes = ButtonDefaults.shapes()) { Text("Accept") }
+                Button(onClick = session::accept, shapes = ButtonDefaults.shapes()) { Text(if (state.pairing) "Pair" else "Accept") }
             }
             state.succeeded -> {
                 TextButton(onClick = onClose, shapes = ButtonDefaults.shapes()) { Text("Dismiss") }

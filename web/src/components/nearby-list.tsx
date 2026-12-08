@@ -17,7 +17,8 @@ export function pickFiles(onFiles: (files: File[]) => void) {
 
 /** Devices on the same network. Tap one to send it the selected files (picking them first if there are none). */
 export function NearbyList() {
-  const { devices, visible, connected, name, rename, setVisible, sendTo } = useNearby()
+  const { devices, visible, connected, name, rename, setVisible, sendTo, vpn, pairWith } =
+    useNearby()
   const invites = useSend((s) => (s.mode === "nearby" ? s.invites : undefined))
   const peers = useSend((s) => s.peers)
   return (
@@ -28,6 +29,8 @@ export function NearbyList() {
       self={name}
       onRename={rename}
       setVisible={setVisible}
+      vpn={vpn}
+      onPair={pairWith}
       status={(d) => tileStatus(invites?.[d.id], peers)}
       onPick={(d) => {
         const s = useSend.getState()

@@ -25,6 +25,7 @@ type Config struct {
 	Relay        bool     `json:"relay"`
 	MaxReceivers int      `json:"maxReceivers"`
 	Version      string   `json:"version,omitempty"` // the server build, set by the caller
+	NetURLs      []string `json:"netUrls,omitempty"` // /api/net over each IP family alone, set by the caller
 }
 
 // TURNCredential implements coturn's REST scheme: username = expiry:rand, password = base64(HMAC-SHA1(secret, username)).

@@ -110,7 +110,7 @@ func TestInviteGatesTheRoomBehindASingleUseTicket(t *testing.T) {
 	}
 
 	var phoneID string
-	for id, c := range h.lobbies["203.0.113.9"] {
+	for id, c := range h.lobbies["n:203.0.113.9"] {
 		if c == rcv {
 			phoneID = id
 		}
@@ -232,5 +232,87 @@ func TestDeclineTellsTheSender(t *testing.T) {
 	h.handle(conn, []byte(fmt.Sprintf(`{"t":"join_room","v":2,"room_id":%q,"ticket":%q}`, room, ticket)))
 	if m := got(t, conn); m["code"] != ErrNotFound {
 		t.Fatalf("declined ticket must be spent: %v", m)
+	}
+}
+
+func joinWith(t *testing.T, h *Hub, c *Client, extra string) map[string]any {
+	t.Helper()
+	c.LobbyOnly = true
+	h.handle(c, []byte(`{"t":"nearby_join","v":2,"device":"d"`+extra+`}`))
+	m := got(t, c)
+	if m["t"] != "nearby_joined" {
+		t.Fatalf("got %v", m)
+	}
+	return m
+}
+
+const tagA = "0123456789abcdef0123456789abcdef"
+
+func TestPairedDevicesSeeEachOtherAcrossNetworksEvenWhenHidden(t *testing.T) {
+	h := NewHub(nil)
+	home, away, stranger := at(t, h, "203.0.113.9"), at(t, h, "198.51.100.7"), at(t, h, "198.51.100.7")
+	joinWith(t, h, home, `,"hidden":true,"pairs":["`+tagA+`"]`)
+	joinWith(t, h, stranger, ``)
+	m := joinWith(t, h, away, `,"pairs":["`+tagA+`"]`)
+	devs := m["devices"].([]any)
+	if len(devs) != 2 {
+		t.Fatalf("away should list the stranger and its hidden paired device: %v", devs)
+	}
+	paired := 0
+	for _, d := range devs {
+		if d.(map[string]any)["pair"] == tagA {
+			paired++
+		}
+	}
+	if paired != 1 {
+		t.Fatalf("exactly the paired device should carry the tag: %v", devs)
+	}
+	if p := got(t, home)["peer"].(map[string]any); p["pair"] != tagA {
+		t.Fatalf("home should be told about away as paired: %v", p)
+	}
+	got(t, stranger)  // the stranger sees away (same network)
+	none(t, stranger) // ...but never the hidden device
+	// a bad tag is refused
+	bad := at(t, h, "192.0.2.1")
+	bad.LobbyOnly = true
+	h.handle(bad, []byte(`{"t":"nearby_join","v":2,"device":"x","pairs":["NOPE"]}`))
+	if m := got(t, bad); m["code"] != ErrBadRequest {
+		t.Fatalf("bad tag: %v", m)
+	}
+}
+
+func TestReachInvitesAcrossLobbies(t *testing.T) {
+	h := NewHub(nil)
+	phone, laptop, snd := at(t, h, "203.0.113.9"), at(t, h, "198.51.100.7"), at(t, h, "198.51.100.7")
+	reach := joinWith(t, h, phone, `,"lan":"abc123"`)["reach"].(string)
+	joinWith(t, h, laptop, ``)
+	h.handle(snd, []byte(`{"t":"create_room","v":2,"nearby":true}`))
+	created := got(t, snd)
+	room, token := created["room_id"].(string), created["token"].(string)
+	h.handle(laptop, []byte(fmt.Sprintf(`{"t":"nearby_invite","reach":%q,"room_id":%q,"token":%q,"kind":"pair"}`, reach, room, token)))
+	inv := got(t, phone)
+	if inv["t"] != "nearby_invite" || inv["kind"] != "pair" {
+		t.Fatalf("got %v", inv)
+	}
+	h.handle(laptop, []byte(fmt.Sprintf(`{"t":"nearby_invite","reach":"wrong","room_id":%q,"token":%q}`, room, token)))
+	if m := got(t, laptop); m["code"] != ErrNotFound {
+		t.Fatalf("unknown reach: %v", m)
+	}
+	h.handle(phone, []byte(fmt.Sprintf(`{"t":"nearby_decline","room_id":%q,"ticket":%q}`, room, inv["ticket"])))
+	if m := got(t, snd); m["peer_id"] != reach {
+		t.Fatalf("decline should name the device as it was invited: %v", m)
+	}
+}
+
+func TestNetTokenJoinsASecondNetwork(t *testing.T) {
+	h := NewHub(nil)
+	v4only, dual := at(t, h, "203.0.113.9"), at(t, h, "2001:db8:1:2::5")
+	joinWith(t, h, v4only, ``)
+	tok := h.NetToken("203.0.113.9", time.Now())
+	if m := joinWith(t, h, dual, `,"nets":["`+tok+`","garbage",`+fmt.Sprintf("%q", tok[:len(tok)-1]+"0")+`]`); len(m["devices"].([]any)) != 1 {
+		t.Fatalf("the dual-stack device should see the IPv4-only one: %v", m)
+	}
+	if _, ok := h.netFromToken(h.NetToken("203.0.113.9", time.Now().Add(-2*NetTokenTTL)), time.Now()); ok {
+		t.Fatal("an expired token was accepted")
 	}
 }

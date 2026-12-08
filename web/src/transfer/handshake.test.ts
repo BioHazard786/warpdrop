@@ -11,6 +11,7 @@ import {
   fromHex,
   mac,
   newEphemeral,
+  pairTag,
   toHex,
   transcript,
   verifyMac,
@@ -48,6 +49,11 @@ describe("crypto vectors (shared with the Go CLI)", () => {
     }
     expect(await commit(s.pub)).toBe(n.commit)
     expect(await sas(ks.authKey, fromHex(n.transcript))).toBe(n.sas)
+  })
+
+  it("names a pairing by the same tag as the CLI", async () => {
+    expect(await pairTag(v.pair.secret)).toBe(v.pair.tag)
+    expect(await pairTag("nope")).toBe("")
   })
 
   it("builds transcripts and MACs", async () => {

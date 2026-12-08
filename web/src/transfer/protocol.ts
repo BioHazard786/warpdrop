@@ -46,8 +46,15 @@ export const frameSchema = z.discriminatedUnion("t", [
     // a nearby sender sends `commit` (hex of SHA-256 of its key) instead of `pub`, and reveals the key later
     pub: z.string().regex(/^([0-9a-f]{64})?$/),
     commit: hex(64).optional(),
+    // a sender paired with the receiver names the pairing (its tag) instead of asking for a code
+    pair: hex(32).optional(),
+    // a sender that wants to pair the two devices instead of sending files
+    mode: z.literal("pair").optional(),
   }),
   z.object({ t: z.literal("reveal"), pub: hex(64) }),
+  // pairing, after auth: the sender's new long-term secret, and the receiver's yes
+  z.object({ t: z.literal("pair"), secret: hex(64) }),
+  z.object({ t: z.literal("pair_ok") }),
   z.object({ t: z.literal("auth"), mac: hex(64) }),
   z.object({
     t: z.literal("manifest"),
