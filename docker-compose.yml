@@ -7,7 +7,6 @@
 services:
   warpdrop:
     image: ghcr.io/biohazard786/warpdrop:${WARPDROP_VERSION:-latest}
-    build: .
     restart: unless-stopped
     ports:
       - "127.0.0.1:8080:8080"

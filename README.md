@@ -53,7 +53,8 @@ The fine print: anyone you give the full code to gets the files. That's not a bu
 ## Self-host
 
 ```bash
-cp .env.example .env && docker compose up -d
+curl -fsSL https://raw.githubusercontent.com/BioHazard786/warpdrop/main/docker-compose.yml -o docker-compose.yml
+docker compose up -d
 ```
 
 One ~20 MB container, put any reverse proxy in front. Point the CLI at it once: `warpdrop config set server https://your.domain`. Everything else is in [DEPLOY.md](DEPLOY.md).

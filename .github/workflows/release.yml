@@ -39,12 +39,11 @@ jobs:
         uses: docker/metadata-action@v6
         with:
           images: ${{ env.REGISTRY }}/${{ github.repository_owner }}/${{ matrix.name }}
-          # a tag publishes its version (and 2.0 / 2 for semver tags); only main publishes :latest.
-          # a manual run publishes nothing but a sha tag, so it can never overwrite :latest.
+          # a version tag publishes 2.3.0, 2.3 and :latest (added by the action for stable semver tags).
+          # main and manual runs publish only a sha tag, so they never overwrite :latest with a "dev" build.
           tags: |
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
-            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
             type=sha
       - uses: docker/build-push-action@v7
         with:

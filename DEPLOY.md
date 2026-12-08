@@ -20,14 +20,17 @@ Nothing binds a public port: a same-host proxy is the only way in.
 ## 1. Run it
 
 ```bash
-git clone https://github.com/BioHazard786/warpdrop.git && cd warpdrop
-cp .env.example .env          # optional: every setting has a working default
+mkdir warpdrop && cd warpdrop
+curl -fsSL https://raw.githubusercontent.com/BioHazard786/warpdrop/main/docker-compose.yml -o docker-compose.yml
+curl -fsSL https://raw.githubusercontent.com/BioHazard786/warpdrop/main/.env.example -o .env   # optional: every setting has a working default
 docker compose up -d
 curl -s http://127.0.0.1:8080/healthz        # ok
 curl -s http://127.0.0.1:8080/api/config     # {"v":2,"iceServers":[...],"relay":true,...}
 ```
 
-To pin a release instead of `latest`, set `WARPDROP_VERSION=2.0.0` in `.env`.
+To pin a release instead of `latest`, set `WARPDROP_VERSION=2.3.0` in `.env`.
+
+To run your own changes, clone the repository and build the image under a local tag: `docker build -t ghcr.io/biohazard786/warpdrop:dev . && WARPDROP_VERSION=dev docker compose up -d`.
 
 ## 2. Hook up your proxy
 
@@ -123,7 +126,11 @@ You usually don't need it: when a direct connection fails, WarpDrop automaticall
    TURN_URLS=turn:turn.example.com:3478?transport=udp,turn:turn.example.com:3478?transport=tcp
    ```
 3. Open **3478 (TCP and UDP)** and **49160-49200 (UDP)** in your firewall, and point `turn.example.com` at the server.
-4. `docker compose --profile turn up -d`
+4. Without a clone of the repository, fetch coturn's config first:
+   ```bash
+   mkdir -p deploy && curl -fsSL https://raw.githubusercontent.com/BioHazard786/warpdrop/main/deploy/turnserver.conf -o deploy/turnserver.conf
+   ```
+5. `docker compose --profile turn up -d`
 
 There are no static TURN users. The app hands every client a **time-limited credential** (24 hours) derived from `TURN_SECRET`, so nothing secret ships in the web bundle.
 
