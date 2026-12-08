@@ -8,6 +8,7 @@ GOBIN := $(shell go env GOPATH)/bin
 
 .PHONY: core
 core:
+	mkdir -p app/libs  # not in git, and gomobile does not create it
 	cd ../../cli && ANDROID_HOME=$(ANDROID_HOME) ANDROID_NDK_HOME=$(NDK) PATH="$(PATH):$(GOBIN)" \
 	  gomobile bind -target=$(ABIS) -androidapi 29 -javapkg=info.warplabs.warpdrop.core -trimpath \
 	  -ldflags="-s -w -checklinkname=0" -o ../apps/android/app/libs/warpcore.aar ./mobile
