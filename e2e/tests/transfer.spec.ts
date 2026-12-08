@@ -106,7 +106,7 @@ test.describe("failures and recovery", () => {
     const seed = Math.floor(Math.random() * 1e6)
     console.log(`fault-injection seed ${seed}`) // reproduce a failure by pinning this
     const rnd = (() => { let s = seed; return () => ((s = (s * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff) })()
-    const f = file("flaky.bin", 24_000_000, seed)
+    const f = file("flaky.bin", 48_000_000, seed)
     const sender = await (await browser.newContext()).newPage()
     const share = await startSend(sender, [f])
     const rx = await openReceiver(await browser.newContext(), `${BASE}/r/${share.roomId}?transport=relay#${share.secret}`)
@@ -114,8 +114,11 @@ test.describe("failures and recovery", () => {
     const download = rx.waitForEvent("download", { timeout: 30_000 })
     await acceptButton(rx).click()
     const dl = await download
+    let from = 0 // progress at the last drop: more must arrive first, so the next drop hits a resumed transport
     for (const at of [0.15 + rnd() * 0.15, 0.45 + rnd() * 0.15, 0.75 + rnd() * 0.1]) {
-      await expect.poll(() => progress(rx), { timeout: 60_000 }).toBeGreaterThan(at * 100)
+      // poll fast: the default 1 s steps skip ~10% of the file and can miss the end of the transfer
+      await expect.poll(() => progress(rx), { timeout: 60_000, intervals: [50] }).toBeGreaterThan(Math.max(at * 100, from + 3))
+      from = await progress(rx)
       await rx.evaluate(() => (window as unknown as { __warpdropTest: { drop(): void } }).__warpdropTest.drop())
     }
     const bytes = await readFile(await dl.path())
